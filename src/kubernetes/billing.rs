@@ -129,10 +129,11 @@ impl Billing {
 }
 
 /// The reservation for one guest of `cpu` whole vCPUs and `memory_gib` GiB: the declared
-/// shape it launches with, so a larger named size reserves what it will use.
+/// shape it launches with, so a larger named size reserves what it will use. Every guest
+/// here runs Docker, which the billing authority prices at its with-Docker rate.
 fn reservation(workspace: &str, generation: &str, cpu: u32, memory_gib: u32) -> Value {
     json!({"resourceId":workspace,"generation":generation,"cpuMillis":u64::from(cpu)*1000,
-        "memoryBytes":i64::from(memory_gib)*1024*1024*1024})
+        "memoryBytes":i64::from(memory_gib)*1024*1024*1024,"docker":true})
 }
 
 pub(super) async fn reserve(
@@ -193,7 +194,7 @@ pub(super) async fn observe(workspace: &str, pod: &Value) -> Result<()> {
     let stamp = chrono::DateTime::from_timestamp_millis(now)
         .context("invalid observation time")?
         .to_rfc3339();
-    billing.publish(&json!({"resourceId":workspace,"generation":generation,"sandboxId":pod["metadata"]["annotations"][lease::SANDBOX],"cpuMillis":u64::from(cpu)*1000,"memoryBytes":i64::from(memory_gib)*1024*1024*1024,"allocatedAt":start,"observedAt":stamp,"releasedAt":null})).await?;
+    billing.publish(&json!({"resourceId":workspace,"generation":generation,"sandboxId":pod["metadata"]["annotations"][lease::SANDBOX],"cpuMillis":u64::from(cpu)*1000,"memoryBytes":i64::from(memory_gib)*1024*1024*1024,"allocatedAt":start,"observedAt":stamp,"releasedAt":null,"docker":true})).await?;
     reserve(workspace, generation, cpu, memory_gib).await
 }
 
@@ -291,7 +292,7 @@ mod tests {
         let default = crate::resource_shape::ResourceShape::default();
         assert_eq!(
             super::reservation("w", "g", default.cpu, default.memory_gib),
-            serde_json::json!({"resourceId":"w","generation":"g","cpuMillis":2000,"memoryBytes":4_i64<<30})
+            serde_json::json!({"resourceId":"w","generation":"g","cpuMillis":2000,"memoryBytes":4_i64<<30,"docker":true})
         );
         let large = crate::resource_shape::ResourceShape::parse("large=8,16Gi,100Gi").unwrap();
         let reserved = super::reservation("w", "g", large.cpu, large.memory_gib);
