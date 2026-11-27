@@ -185,3 +185,39 @@ fn absolute_links_are_never_followed() {
     assert!(!outside.path().join("planted").exists());
     assert_eq!(fs::read_dir(target.path()).expect("entries").count(), 0);
 }
+
+/// Foundry, 27 Nov 2026: the first Docker move that got past sandbox creation failed
+/// with "workspace archive must use USTAR headers". A checkout's longer paths (and
+/// link targets) do not fit a USTAR header, so export writes GNU long-name records.
+#[test]
+fn long_paths_and_link_targets_move_intact() {
+    let source = tempfile::tempdir().expect("source");
+    let deep = format!(
+        "repo/node_modules/{}/dist/{}",
+        "a-package-with-a-long-name/node_modules/another-package-with-a-long-name".repeat(2),
+        "x".repeat(120)
+    );
+    assert!(deep.len() > 255, "longer than a USTAR name and prefix");
+    let file = source.path().join(&deep);
+    fs::create_dir_all(file.parent().expect("parent")).expect("parent");
+    fs::write(&file, b"contents").expect("long file");
+    let target = format!("/usr/local/toolchains/{}", "t".repeat(140));
+    symlink(&target, source.path().join("long-link")).expect("long link");
+    let source = Workspace::open(source.path()).expect("source capability");
+    let mut archive = Vec::new();
+    workspace::export(&source, &mut archive).expect("export long paths");
+    let destination = tempfile::tempdir().expect("target");
+    let target_workspace = Workspace::open(destination.path()).expect("target capability");
+    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import long paths");
+    assert_eq!(
+        fs::read(destination.path().join(&deep)).expect("long file"),
+        b"contents"
+    );
+    assert_eq!(
+        fs::read_link(destination.path().join("long-link")).expect("long link"),
+        std::path::Path::new(&target)
+    );
+    let mut again = Vec::new();
+    workspace::export(&target_workspace, &mut again).expect("re-export");
+    assert_eq!(archive, again);
+}

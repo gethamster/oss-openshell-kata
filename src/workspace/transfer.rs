@@ -12,6 +12,9 @@ use std::{
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_WIRE: u64 = MAX_BYTES + 128 * 1024 * 1024;
+/// Linux `PATH_MAX`. A path or link target past the USTAR fields travels in a GNU
+/// long-name or long-link record; a checkout's `node_modules` goes well past 255.
+const MAX_PATH_BYTES: usize = 4096;
 
 fn reserved(name: &str) -> bool {
     name == ".system-processes" || name == ".system-quiesced" || name.starts_with(".system-import-")
@@ -22,7 +25,7 @@ fn path(value: &Path) -> Result<String> {
         .to_str()
         .context("workspace archive path must be UTF-8")?;
     ensure!(
-        !value.is_empty() && value.len() <= 255,
+        !value.is_empty() && value.len() <= MAX_PATH_BYTES,
         "workspace archive path limit exceeded"
     );
     ensure!(
@@ -140,8 +143,9 @@ fn export_dir<W: Write>(
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             header.set_mode(0o777);
-            header.set_link_name(target)?;
-            archive.append_data(&mut header, &full, std::io::empty())?;
+            // `append_link` writes a GNU long-link record for a target that does not
+            // fit the USTAR field, as `append_data` does for a long path.
+            archive.append_link(&mut header, &full, &target)?;
         } else {
             ensure!(metadata.is_file(), "workspace contains a special file");
             *bytes = bytes
@@ -218,7 +222,11 @@ fn import_staged(workspace: &Workspace, input: impl Read) -> Result<Vec<(String,
     let mut names = BTreeSet::new();
     let mut directories = Vec::new();
     let mut bytes = 0_u64;
-    for entry in archive.entries()?.raw(true) {
+    // Export writes USTAR entries, each preceded by a GNU long-name or long-link
+    // record when its path or link target does not fit the USTAR fields. Those
+    // records are folded into the entry they precede; every entry itself is USTAR,
+    // and its full path and target are checked below like any other.
+    for entry in archive.entries()? {
         let mut entry = entry?;
         ensure!(
             entry.header().as_ustar().is_some(),
