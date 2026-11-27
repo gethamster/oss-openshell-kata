@@ -128,11 +128,28 @@ impl Billing {
     }
 }
 
-pub(super) async fn reserve(workspace: &str, generation: &str) -> Result<()> {
+/// The reservation for one guest of `cpu` whole vCPUs and `memory_gib` GiB: the declared
+/// shape it launches with, so a larger named size reserves what it will use.
+fn reservation(workspace: &str, generation: &str, cpu: u32, memory_gib: u32) -> Value {
+    json!({"resourceId":workspace,"generation":generation,"cpuMillis":u64::from(cpu)*1000,
+        "memoryBytes":i64::from(memory_gib)*1024*1024*1024})
+}
+
+pub(super) async fn reserve(
+    workspace: &str,
+    generation: &str,
+    cpu: u32,
+    memory_gib: u32,
+) -> Result<()> {
     let Some(billing) = Billing::configured()? else {
         return Ok(());
     };
-    let result=billing.post("/api/internal/billing/sandbox-reservations",&json!({"resourceId":workspace,"generation":generation,"cpuMillis":2000,"memoryBytes":4_i64*1024*1024*1024})).await?;
+    let result = billing
+        .post(
+            "/api/internal/billing/sandbox-reservations",
+            &reservation(workspace, generation, cpu, memory_gib),
+        )
+        .await?;
     if result["enrolled"] == true {
         billing.save(
             &billing.path(generation, "enrolled")?,
@@ -177,7 +194,7 @@ pub(super) async fn observe(workspace: &str, pod: &Value) -> Result<()> {
         .context("invalid observation time")?
         .to_rfc3339();
     billing.publish(&json!({"resourceId":workspace,"generation":generation,"sandboxId":pod["metadata"]["annotations"][lease::SANDBOX],"cpuMillis":u64::from(cpu)*1000,"memoryBytes":i64::from(memory_gib)*1024*1024*1024,"allocatedAt":start,"observedAt":stamp,"releasedAt":null})).await?;
-    reserve(workspace, generation).await
+    reserve(workspace, generation, cpu, memory_gib).await
 }
 
 /// The guest's whole vCPUs and GiB memory: requests equal limits and stay within
@@ -269,6 +286,24 @@ pub(super) async fn reconcile(client: &Client, workspace: &str, _pods: &[Value])
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_reserves_its_declared_shape() {
+        let default = crate::resource_shape::ResourceShape::default();
+        assert_eq!(
+            super::reservation("w", "g", default.cpu, default.memory_gib),
+            serde_json::json!({"resourceId":"w","generation":"g","cpuMillis":2000,"memoryBytes":4_i64<<30})
+        );
+        let large = crate::resource_shape::ResourceShape::parse("large=8,16Gi,100Gi").unwrap();
+        let reserved = super::reservation("w", "g", large.cpu, large.memory_gib);
+        assert_eq!(
+            (
+                reserved["cpuMillis"].as_u64(),
+                reserved["memoryBytes"].as_i64()
+            ),
+            (Some(8000), Some(16_i64 << 30))
+        );
+    }
+
     #[test]
     fn billing_client_starts_without_a_process_provider() {
         const CHILD: &str = "KATA_BILLING_PROVIDER_TEST_CHILD";

@@ -196,7 +196,8 @@ pub(super) async fn create(
             .filter(|v| *v > 0)
             .context("sandbox lease expired before boot")?
     );
-    super::billing::reserve(&state.workspace, launch.nonce).await?;
+    let shape = launch.resource_shape.clone().unwrap_or_default();
+    super::billing::reserve(&state.workspace, launch.nonce, shape.cpu, shape.memory_gib).await?;
     client.apply(&pod).await?;
     let ready = wait_ready(client, &state, launch.storage_class, launch.network).await?;
     store.known_hosts(launch.sandbox, &ready.host, &host_key)?;
