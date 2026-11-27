@@ -38,11 +38,30 @@ fn path(value: &Path) -> Result<String> {
     Ok(value.into())
 }
 
+/// A symlink the archive may carry. Its target is link text only: neither export nor
+/// import ever follows a link (every open and directory walk is no-follow), so the
+/// target names what the workspace user sees, not what the helper touches.
+///
+/// - A relative target must stay inside `/sandbox`.
+/// - An absolute target must be normalized (no `.` or `..`). Tools write these into a
+///   workspace for paths of the image both runtimes share: a toolchain linked into
+///   `.rustup`, a Python virtual environment's interpreter, a coding CLI's launcher
+///   links. The workspace user can create the same link in either runtime.
 fn link_target(name: &str, target: &Path) -> Result<()> {
     ensure!(
-        !target.as_os_str().is_empty() && !target.is_absolute(),
-        "workspace symlink must be relative"
+        !target.as_os_str().is_empty() && target.as_os_str().len() <= 4096,
+        "invalid workspace symlink target"
     );
+    if target.is_absolute() {
+        ensure!(
+            target
+                .components()
+                .skip(1)
+                .all(|part| matches!(part, Component::Normal(_))),
+            "absolute workspace symlink must be normalized"
+        );
+        return Ok(());
+    }
     let mut depth = Path::new(name)
         .parent()
         .map_or(0, |parent| parent.components().count());
@@ -115,7 +134,8 @@ fn export_dir<W: Write>(
                 bytes,
             )?;
         } else if metadata.file_type().is_symlink() {
-            let target = directory.read_link(&name)?;
+            // `read_link_contents`: `read_link` refuses an absolute target outright.
+            let target = directory.read_link_contents(&name)?;
             link_target(&full, &target)?;
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
@@ -240,7 +260,9 @@ fn import_staged(workspace: &Workspace, input: impl Read) -> Result<Vec<(String,
                 .link_name()?
                 .context("missing workspace symlink target")?;
             link_target(&name, &target)?;
-            parent.symlink(&target, &leaf)?;
+            // Creates the link without resolving its target (`symlink` refuses an
+            // absolute one); the leaf is created in a no-follow parent.
+            parent.symlink_contents(&target, &leaf)?;
         } else {
             anyhow::bail!("unsupported workspace archive entry");
         }

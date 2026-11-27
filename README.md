@@ -102,9 +102,11 @@ and leaves stopped holders in place until normal sandbox stop/restart or deletio
 It never signals a PID selected by a workspace record.
 
 `export` and `import` stream deterministic USTAR workspace archives for runtime
-moves. They retain hidden files and executable permissions, allow only relative
-symlinks contained by `/sandbox`, and reject hard links, special files, extensions,
-duplicate paths, and escapes. Each archive is bounded to 1 GiB of content and
+moves. They retain hidden files and executable permissions, allow relative
+symlinks contained by `/sandbox` and normalized absolute symlinks (such as a toolchain
+or virtual environment interpreter in the image), carried as link text and never
+followed, and reject hard links, special files, extensions, duplicate paths, escaping
+relative links and escapes. Each archive is bounded to 1 GiB of content and
 100,000 entries. Import validates in a private staging directory before replacing
 the candidate's user files; retries replace the same data. Helper process records
 and freeze markers never transfer. This guest convenience protocol is separate
