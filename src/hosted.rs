@@ -105,7 +105,9 @@ pub fn validate_request(sandbox: &DriverSandbox, image: &str, shape: &ResourceSh
     Ok(())
 }
 
-/// Admit hosted TCP intent under an explicit immutable operator ceiling.
+/// Admit hosted TCP intent under an explicit immutable operator ceiling. An
+/// inspected REST endpoint needs its own exact ceiling entry; the hosted broker
+/// mediates its provider credentials, as the local broker does.
 pub fn validate_brokered_request(
     sandbox: &DriverSandbox,
     image: &str,
@@ -118,7 +120,7 @@ pub fn validate_brokered_request(
         .as_ref()
         .and_then(|spec| spec.policy.as_ref())
         .ok_or_else(|| anyhow::anyhow!("explicit VM policy required"))?;
-    crate::network::compile_native(native, ceiling)
+    crate::network::compile_native_with_inspection(native, ceiling)
 }
 
 fn validate_resources(sandbox: &DriverSandbox, image: &str, shape: &ResourceShape) -> Result<()> {
@@ -190,6 +192,7 @@ impl RuntimeProof {
         operator_path: Option<&std::path::Path>,
         nonce: &str,
         expected_policy: Option<&crate::network::NetworkPolicy>,
+        workspace_origin: Option<&crate::network::Endpoint>,
     ) -> Result<()> {
         let Some(path) = operator_path else {
             return self.validate(sandbox, image, shape, runtime_identity);
@@ -200,8 +203,14 @@ impl RuntimeProof {
             !challenge.is_nil() && challenge.to_string() == nonce,
             "invalid runtime proof challenge"
         );
-        let initial_ceiling =
-            validate_brokered_request(sandbox, image, shape, &operator.operator_ceiling)?;
+        let initial_ceiling = validate_brokered_request(
+            sandbox,
+            image,
+            shape,
+            &operator
+                .operator_ceiling
+                .with_workspace_origin(workspace_origin)?,
+        )?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -246,6 +255,7 @@ impl RuntimeProof {
             protected_hostname_suffixes: operator.protected_hostname_suffixes,
             baseline_denied_cidrs: operator.baseline_denied_cidrs,
             authorization_lease_secs: operator.authorization_lease_secs,
+            workspace_origin: workspace_origin.cloned(),
         };
         ensure!(
             broker.config_sha256 == expected_config.digest()?

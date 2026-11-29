@@ -8,9 +8,11 @@ use crate::network::{
     BrokerHandle, NetworkPolicy,
     broker::{Connector, Stream, SystemConnector, bind_with_connector},
     globally_routable,
+    mediation::Mediation,
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::BoxFuture;
+use openshell_supervisor_network::l7::tls::SandboxCa;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
@@ -124,7 +126,7 @@ impl Connector for HostedConnector {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, Result<Vec<SocketAddr>>> {
         Box::pin(async move {
             self.guard.check(None)?;
-            self.guard.config.check_host(host)?;
+            self.guard.config.check_host(host, port)?;
             let addresses = self.inner.resolve(host, port).await?;
             ensure!(
                 !addresses.is_empty() && addresses.len() <= 256,
@@ -222,6 +224,7 @@ impl HostedBrokerHandle {
                 .active_connections()
                 .await,
             stopping: state.stopping,
+            material: None,
         })
     }
     /// Process an exact-binding, process-epoch and generation-checked request.
@@ -250,6 +253,22 @@ impl HostedBrokerHandle {
                     rollback.disarm();
                 }
                 return result;
+            }
+            HostedControlRequest::Credentials {
+                guest_ip, snapshot, ..
+            } => {
+                let mediation = self
+                    .broker
+                    .as_ref()
+                    .expect("broker active")
+                    .mediation()
+                    .context("broker has no provider mediation")?;
+                mediation.bind_guest(IpAddr::V4(*guest_ip))?;
+                let snapshot = snapshot.decode()?;
+                let material = mediation.install(&snapshot);
+                let mut response = self.response(&state, request.nonce()).await?;
+                response.material = Some(material);
+                return Ok(response);
             }
             HostedControlRequest::Stop { .. } => {
                 self.guard.revoke();
@@ -334,7 +353,8 @@ impl HostedBrokerHandle {
             state.policy != policy || state.denied != denied || !self.guard.active_at(time);
         if changes {
             self.guard.revoke();
-            broker.deny_and_drain().await?;
+            // Installed credentials stay: only Stop revokes them.
+            broker.drain().await?;
         }
         let time = now()?;
         inventory.validate_at(time)?;
@@ -422,18 +442,32 @@ fn deadline(expires: u64) -> Result<Instant> {
 }
 
 /// Start the same TCP broker with additional external-hosted authority guards.
+///
+/// The broker mediates provider credentials for its one sandbox. With the
+/// launch's proxy CA it also inspects the destinations its policy names as
+/// inspected; without one it refuses them.
 pub async fn bind_hosted_broker(
     address: SocketAddr,
     config: HostedBrokerConfig,
     inventory: InfrastructureInventory,
+    ca: Option<SandboxCa>,
 ) -> Result<HostedBrokerHandle> {
-    bind_hosted_with_connector(address, config, inventory, Arc::new(SystemConnector)).await
+    let mediation = Mediation::new(config.binding.sandbox_id.clone(), None, ca)?;
+    bind_hosted_with_connector(
+        address,
+        config,
+        inventory,
+        Arc::new(SystemConnector),
+        Some(mediation),
+    )
+    .await
 }
 async fn bind_hosted_with_connector(
     address: SocketAddr,
     config: HostedBrokerConfig,
     inventory: InfrastructureInventory,
     inner: Arc<dyn Connector>,
+    mediation: Option<Mediation>,
 ) -> Result<HostedBrokerHandle> {
     let config = Arc::new(config.normalized()?);
     let time = now()?;
@@ -481,7 +515,7 @@ async fn bind_hosted_with_connector(
             guard: guard.clone(),
             inner,
         }),
-        None,
+        mediation,
     )
     .await?;
     let stop_watch = CancellationToken::new();

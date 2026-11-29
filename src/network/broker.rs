@@ -141,6 +141,11 @@ impl BrokerHandle {
         if let Some(mediation) = &self.state.mediation {
             mediation.revoke();
         }
+        self.drain().await
+    }
+    /// Close every connection under deny-all, keeping installed credentials: a
+    /// hosted policy change re-authorizes the same launch.
+    pub(super) async fn drain(&self) -> Result<u64> {
         self.replace_policy_inner(NetworkPolicy::default(), true)
             .await
     }

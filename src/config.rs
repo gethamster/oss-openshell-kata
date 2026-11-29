@@ -364,11 +364,14 @@ impl Config {
                 let selected = self.for_sandbox(sandbox);
                 if let Some(path) = &self.hosted_network_config {
                     let operator = crate::kubernetes::HostedNetworkConfig::load(path)?;
+                    let origin = crate::guest::workspace_origin_blocking(self, &sandbox.workspace)?;
                     crate::hosted::validate_brokered_request(
                         sandbox,
                         selected.guest_image.as_deref().unwrap_or(""),
                         &selected.resource_shape,
-                        &operator.operator_ceiling,
+                        &operator
+                            .operator_ceiling
+                            .with_workspace_origin(origin.as_ref())?,
                     )
                     .map(|_| ())
                 } else {

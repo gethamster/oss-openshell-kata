@@ -173,7 +173,7 @@ async fn fixture_with(guest: IpAddr, access: RestAccess, uninspected: bool) -> R
     let ca = SandboxCa::generate().map_err(|_| anyhow!("sandbox CA"))?;
     let guest_ca = ca.cert_pem().to_owned();
     let upstream = build_upstream_client_config(&origin.ca).map_err(|_| anyhow!("roots"))?;
-    let mediation = Mediation::with_upstream(SANDBOX.into(), guest, Some(ca), upstream)?;
+    let mediation = Mediation::with_upstream(SANDBOX.into(), Some(guest), Some(ca), upstream)?;
     let connector = Arc::new(OriginConnector {
         route: origin.address,
         dials: AtomicUsize::new(0),
@@ -266,7 +266,7 @@ fn placeholder(material: &GuestMaterial) -> String {
 #[test]
 fn guest_material_holds_placeholders_and_public_trust_only() -> Result<()> {
     let ca = SandboxCa::generate().map_err(|_| anyhow!("CA"))?;
-    let mediation = Mediation::new(SANDBOX.into(), "10.0.0.2".parse()?, Some(ca))?;
+    let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), Some(ca))?;
     let material = mediation.install(&snapshot(7, Some(SECRET)));
     assert_eq!(material.withheld, None);
     assert_eq!(material.provider_env_revision, 7);
@@ -299,7 +299,7 @@ fn guest_material_holds_placeholders_and_public_trust_only() -> Result<()> {
 
 #[test]
 fn unusable_snapshots_revoke_installed_credentials() -> Result<()> {
-    let mediation = Mediation::new(SANDBOX.into(), "10.0.0.2".parse()?, None)?;
+    let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
     let token = placeholder(&mediation.install(&snapshot(1, Some(SECRET))));
     let resolves = |mediation: &Mediation| {
         mediation
@@ -734,5 +734,18 @@ async fn a_refused_upgrade_never_becomes_an_uninspected_tunnel() -> Result<()> {
     let heads = fixture.origin.heads.lock().expect("origin lock").clone();
     assert_eq!(heads.len(), 1, "{heads:?}");
     assert!(heads[0].starts_with("GET /plain"));
+    Ok(())
+}
+
+#[test]
+fn a_late_bound_guest_is_admitted_only_once_bound_and_never_moves() -> Result<()> {
+    let mediation = Mediation::new(SANDBOX.into(), None, None)?;
+    let guest: IpAddr = "10.176.0.9".parse()?;
+    assert!(!mediation.admits_peer(guest));
+    mediation.bind_guest(guest)?;
+    assert!(mediation.admits_peer(guest));
+    mediation.bind_guest(guest)?;
+    assert!(mediation.bind_guest("10.176.0.10".parse()?).is_err());
+    assert!(!mediation.admits_peer("10.176.0.10".parse()?));
     Ok(())
 }

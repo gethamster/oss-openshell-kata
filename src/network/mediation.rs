@@ -79,10 +79,36 @@ impl GuestMaterial {
     }
 }
 
+/// A base64 provider snapshot on a private control channel. It carries
+/// credentials, so it is never formatted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderSnapshot(pub String);
+impl std::fmt::Debug for ProviderSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Snapshot([REDACTED])")
+    }
+}
+impl ProviderSnapshot {
+    pub fn encode(snapshot: &[u8]) -> Self {
+        use base64::Engine as _;
+        Self(base64::engine::general_purpose::STANDARD.encode(snapshot))
+    }
+    /// The snapshot bytes; a decoding error never quotes the input.
+    pub fn decode(&self) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.0)
+            .map_err(|_| anyhow!("invalid provider snapshot encoding"))
+    }
+}
+
 /// Provider credentials and TLS identity for exactly one sandbox broker.
 pub struct Mediation {
     sandbox_id: String,
-    guest_ip: IpAddr,
+    /// The fenced guest's address. A hosted broker starts before its guest, so
+    /// the launcher binds it once, with the first credential installation.
+    guest_ip: std::sync::OnceLock<IpAddr>,
     tls: Option<(ProxyTlsState, String)>,
     credentials: ProviderCredentialState,
     revision: Mutex<u64>,
@@ -93,7 +119,11 @@ pub struct Mediation {
 impl Mediation {
     /// Bind mediation to one sandbox and its fenced guest address. Without a
     /// CA, credentials can be installed but no destination is inspected.
-    pub fn new(sandbox_id: String, guest_ip: IpAddr, ca: Option<SandboxCa>) -> Result<Self> {
+    pub fn new(
+        sandbox_id: String,
+        guest_ip: Option<IpAddr>,
+        ca: Option<SandboxCa>,
+    ) -> Result<Self> {
         let upstream = build_upstream_client_config(&read_system_ca_bundle())
             .map_err(|error| anyhow!("upstream TLS roots unavailable: {error}"))?;
         Self::with_upstream(sandbox_id, guest_ip, ca, upstream)
@@ -101,7 +131,7 @@ impl Mediation {
 
     pub(crate) fn with_upstream(
         sandbox_id: String,
-        guest_ip: IpAddr,
+        guest_ip: Option<IpAddr>,
         ca: Option<SandboxCa>,
         upstream: Arc<rustls::ClientConfig>,
     ) -> Result<Self> {
@@ -113,9 +143,13 @@ impl Mediation {
                 certificate,
             )
         });
+        let bound = std::sync::OnceLock::new();
+        if let Some(guest_ip) = guest_ip {
+            let _ = bound.set(guest_ip);
+        }
         Ok(Self {
             sandbox_id,
-            guest_ip,
+            guest_ip: bound,
             tls,
             credentials: ProviderCredentialState::from_environment(
                 0,
@@ -146,13 +180,32 @@ impl Mediation {
             .map_err(|_| anyhow!("invalid proxy CA credentials"))
     }
 
+    /// The installed snapshot's revision; zero when nothing is installed.
+    #[cfg(test)]
+    pub(crate) fn installed_revision(&self) -> u64 {
+        *self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn sandbox_id(&self) -> &str {
         &self.sandbox_id
     }
 
-    /// Whether a connection originates from this sandbox's fenced guest.
+    /// Whether a connection originates from this sandbox's fenced guest. No
+    /// peer is admitted before the guest's address is bound.
     pub fn admits_peer(&self, peer: IpAddr) -> bool {
-        peer == self.guest_ip
+        self.guest_ip.get() == Some(&peer)
+    }
+
+    /// Bind the fenced guest's address. Binding the same address again is a
+    /// no-op; another address is refused, so a binding never moves.
+    pub fn bind_guest(&self, guest_ip: IpAddr) -> Result<()> {
+        if *self.guest_ip.get_or_init(|| guest_ip) != guest_ip {
+            bail!("credential mediation is bound to another guest address");
+        }
+        Ok(())
     }
 
     pub fn inspects(&self) -> bool {

@@ -35,6 +35,7 @@ pub(crate) fn node_broker_manifest(
         response: None,
         uid: String::new(),
         ip: String::new(),
+        ca_certificate: None,
     };
     broker_manifest::pod(&binding, config.binding.expires_at_unix)
 }

@@ -243,6 +243,8 @@ pub(super) fn derive(config: &Config, guest: &Value, launch: &Launch) -> Result<
         baseline_denied_cidrs: operator.baseline_denied_cidrs.clone(),
         protected_hostname_suffixes: operator.protected_hostname_suffixes.clone(),
         authorization_lease_secs: operator.authorization_lease_secs,
+        // Only the operator's grant on the observed source namespace.
+        workspace_origin: crate::network::workspace_origin_of(&launch.source_namespace)?,
         ..broker_config.clone()
     };
     ensure!(

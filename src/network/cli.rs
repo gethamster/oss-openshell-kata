@@ -36,6 +36,16 @@ enum Command {
         inventory: PathBuf,
         #[arg(long)]
         control: PathBuf,
+        /// Directory holding this launch's proxy CA (`proxy-ca-key`,
+        /// `proxy-ca-cert`); without it, inspected destinations are refused.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+    },
+    HostedCredentials {
+        #[arg(long)]
+        control: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
     },
     HostedAuthorize {
         #[arg(long)]
@@ -133,16 +143,7 @@ enum Command {
         nonce: String,
     },
 }
-/// Base64 protobuf provider snapshot; it carries credentials, so it is never
-/// formatted.
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-struct Snapshot(String);
-impl std::fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Snapshot([REDACTED])")
-    }
-}
+use mediation::ProviderSnapshot as Snapshot;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -319,7 +320,7 @@ async fn run_broker(
             let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
             Mediation::new(
                 sandbox_id,
-                guest_ip,
+                Some(guest_ip),
                 Mediation::load_ca(credentials.as_deref())?,
             )
         })
@@ -349,7 +350,11 @@ pub async fn run_network(cli: NetworkCli) -> Result<()> {
             config,
             inventory,
             control,
-        } => super::guard::cli::serve(bind, &config, &inventory, &control).await,
+            ca,
+        } => super::guard::cli::serve(bind, &config, &inventory, &control, ca.as_deref()).await,
+        Command::HostedCredentials { control, request } => {
+            super::guard::cli::from_path(&control, &request, "credentials").await
+        }
         Command::HostedAuthorize { control, request } => {
             super::guard::cli::from_path(&control, &request, "authorize").await
         }

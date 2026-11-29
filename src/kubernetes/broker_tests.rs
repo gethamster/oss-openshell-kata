@@ -40,6 +40,7 @@ fn binding() -> broker_config::Binding {
         namespace_uid: config().broker_namespace_uid,
         uid: String::new(),
         ip: String::new(),
+        ca_certificate: None,
     }
 }
 #[test]
@@ -212,6 +213,7 @@ fn bound() -> broker_config::Binding {
         protected_hostname_suffixes: vec![],
         baseline_denied_cidrs: vec![],
         authorization_lease_secs: 20,
+        workspace_origin: None,
     };
     b.config_sha256 = c.digest().expect("digest");
     b.broker_config = Some(c);
@@ -237,6 +239,7 @@ fn response(b: &broker_config::Binding) -> crate::network::HostedControlResponse
         authorization_expires_at_unix: 0,
         active_connections: 0,
         stopping: false,
+        material: None,
     }
 }
 #[test]
@@ -361,7 +364,7 @@ case "$*" in
 *"hosted-ready"*) for arg do last="$arg"; done; sed "s/CHALLENGE/$last/g" "$root/response.json";;
 *"hosted-inspect"*|*"hosted-stop"*|*"hosted-authorize"*) cat > "$root/request.json"; nonce=$(sed -n 's/.*"nonce":"\([^"]*\)".*/\1/p' "$root/request.json"); response=response; case "$*" in *hosted-stop*) response=stop;; *hosted-authorize*) response=authorize;; esac; sed "s/CHALLENGE/$nonce/g" "$root/$response.json"; if test -f "$root/replacement.json"; then cp "$root/replacement.json" "$root/pod.json"; fi;;
 *"delete --raw "*) cat > "$root/delete.json"; rm "$root/pod.json";;
-*"get networkpolicy "*|*"get configmap "*) :;;
+*"get networkpolicy "*|*"get configmap "*|*"get secret "*) :;;
 *"apply "*) cat > "$root/applied.json"; case "$(cat "$root/applied.json")" in *'"kind":"Pod"'*) cp "$root/bootpod.json" "$root/pod.json";; esac;;
 *) exit 1;;
 esac

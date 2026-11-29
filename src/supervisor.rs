@@ -316,6 +316,7 @@ impl Runtime {
                     &spec,
                     config.guest_image.as_deref().unwrap_or(""),
                     &config.resource_shape,
+                    crate::guest::workspace_origin_blocking(&config, &spec.workspace)?.as_ref(),
                 )
             })
             .transpose()?;
@@ -349,7 +350,9 @@ impl Runtime {
     }
     /// Whether attached provider credentials are injected by the host broker.
     fn mediates_providers(&self) -> bool {
-        self.operator_policy.is_some() && self.hosted_network.is_none()
+        // The local host broker and the hosted network broker both hold the
+        // provider credentials outside the guest.
+        self.operator_policy.is_some() || self.hosted_network.is_some()
     }
     /// Environment for guest commands: provider placeholders and the proxy
     /// CA trust settings, as the native supervisor gives its children.
@@ -761,7 +764,11 @@ impl Runtime {
             }
             return Ok(());
         }
-        let inspected = applied.is_some_and(|policy| !policy.network.tls_inspect.is_empty());
+        let inspected = applied.is_some_and(|policy| !policy.network.tls_inspect.is_empty())
+            || self
+                .hosted_network
+                .as_ref()
+                .is_some_and(crate::hosted_network::RuntimeNetwork::inspects);
         let mut installed = self.provider_digest.lock().await;
         if installed.is_none() && providers.environment.is_empty() && !inspected {
             return Ok(());

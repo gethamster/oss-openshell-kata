@@ -209,6 +209,35 @@ Docker daemon/client/build settings. External host fencing remains authoritative
 when guest root removes those settings. Combined namespace and Pod selectors
 limit guest-to-broker traffic; the observed Pod IP is routing information.
 
+### Provider credentials and the workspace grant
+
+The hosted broker mediates provider credentials the same way the local broker
+does (`src/network/mediation.rs`). Each launch gets a fresh proxy CA. Its key
+is only in the broker's Secret `<broker>-ca` in `openshell-network`, mounted at
+`/broker-ca`; the guest Secret carries only the public certificate, which
+`runtime/kubernetes-init.sh` installs at `/etc/openshell-tls/openshell-ca.pem`
+with the combined `ca-bundle.pem`. Admission compiles with inspection: an
+inspected REST endpoint needs its own exact ceiling entry, and gateway-composed
+provider rules grant nothing. The adapter installs each changed gateway provider
+snapshot with the launcher's `credentials` action, which verifies the guest and
+sends `hosted-credentials` to its broker on kubectl's stdin. The broker binds the
+verified guest address once, keeps the real values, and returns placeholders and
+the CA certificate. A policy change keeps installed credentials; Stop revokes
+them. The controller needs `get`, `create` and `delete` on Secrets in
+`openshell-network`.
+
+An operator may grant one workspace exactly one more destination, its tenant's
+own host, with the annotation `openshell-kata.io/workspace-origin: host:port` on
+that workspace's namespace. The value is one exact public DNS name and a nonzero
+port; a wildcard, an address or a bare label is refused, and a malformed value
+fails closed. The grant joins the ceiling only for that namespace's sandboxes,
+and only that host and port are exempt from `protected_hostname_suffixes`. The
+adapter reads it through the launcher's `workspace-origin` action, the launcher
+writes it into the broker configuration from the namespace it observes, and the
+node guard recomputes it from its own read of the source namespace, so neither
+the adapter nor the controller can add or change it. The broker configuration
+and its digest are unchanged without a grant.
+
 Every authorization uses a fresh admitted gateway snapshot and a private broker
 control operation bound to the source namespace UID, sandbox, launch nonce,
 original expiry, broker process epoch and expected generation. A lease lasts at

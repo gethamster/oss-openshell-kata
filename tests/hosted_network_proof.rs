@@ -71,6 +71,7 @@ fn fixture() -> anyhow::Result<(tempfile::TempDir, c::DriverSandbox, NetworkPoli
         protected_hostname_suffixes: vec!["internal.example".into()],
         baseline_denied_cidrs: vec!["8.8.8.8/32".into()],
         authorization_lease_secs: 30,
+        workspace_origin: None,
     };
     std::fs::write(
         root.path().join("operator.json"),
@@ -118,6 +119,7 @@ fn brokered_proofs_pin_policy_launch_process_and_external_fence() -> anyhow::Res
             Some(&path),
             nonce(),
             Some(&policy),
+            None,
         )
     };
     verify(value.clone())?;
@@ -187,6 +189,7 @@ fn startup_deny_all_is_not_a_successful_authorization() -> anyhow::Result<()> {
         Some(&path),
         nonce(),
         None,
+        None,
     )?;
     assert!(
         proof
@@ -197,7 +200,8 @@ fn startup_deny_all_is_not_a_successful_authorization() -> anyhow::Result<()> {
                 POD,
                 Some(&path),
                 nonce(),
-                Some(&policy)
+                Some(&policy),
+                None,
             )
             .is_err()
     );
