@@ -622,4 +622,29 @@ mod tests {
             assert!(forward_body(&mut input, &mut output, body).await.is_err());
         }
     }
+    /// An inspected tunnel to one tenant's host never carries a request for
+    /// another host on the same address (a shared ingress routes by Host).
+    #[test]
+    fn inspected_requests_name_only_the_tunnel_destination() {
+        let head =
+            |host: &str| format!("GET /git/o/r.git/info/refs HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let own = "team-a.example.com";
+        let request =
+            parse_inspected_head(head(own).as_bytes(), own, 443, false).expect("own host");
+        let forward = String::from_utf8(request.forward).expect("utf8");
+        assert!(forward.starts_with("GET /git/o/r.git/info/refs HTTP/1.1\r\nHost: team-a.example.com\r\nConnection: close\r\n"));
+        for refused in [
+            head("team-b.example.com"),
+            head("team-a.example.com:8443"),
+            head("TEAM-B.example.com"),
+            format!("GET / HTTP/1.1\r\nHost: {own}\r\nHost: team-b.example.com\r\n\r\n"),
+            "GET / HTTP/1.1\r\n\r\n".into(),
+            format!("GET http://team-b.example.com/ HTTP/1.1\r\nHost: {own}\r\n\r\n"),
+        ] {
+            assert!(
+                parse_inspected_head(refused.as_bytes(), own, 443, false).is_err(),
+                "{refused}"
+            );
+        }
+    }
 }

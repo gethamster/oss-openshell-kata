@@ -93,6 +93,14 @@ impl Client {
         Ok(())
     }
 
+    /// Create one new object; an existing one is refused, never changed. Needs
+    /// only the `create` verb.
+    pub(super) async fn create(&self, value: &Value) -> Result<()> {
+        self.checked(&["create", "-f", "-"], Some(serde_json::to_vec(value)?))
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn delete(&self, kind: &str, name: &str, namespace: &str) -> Result<()> {
         self.checked(
             &[
