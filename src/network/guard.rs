@@ -6,7 +6,7 @@ pub(super) mod cli;
 mod runtime;
 pub use runtime::{HostedBrokerHandle, bind_hosted_broker};
 
-use super::{NetworkPolicy, compile_native, normalize_host};
+use super::{NetworkPolicy, compile_native_with_inspection, normalize_host};
 use crate::proto::openshell::sandbox::v1::SandboxPolicy;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,12 @@ pub struct HostedBrokerConfig {
     pub protected_hostname_suffixes: Vec<String>,
     pub baseline_denied_cidrs: Vec<String>,
     pub authorization_lease_secs: u64,
+    /// The operator's grant on the sandbox's own namespace (its tenant's own
+    /// host): one exact destination admitted beyond the operator ceiling and
+    /// exempt from the protected names, for this launch only. Absent, the
+    /// configuration and its digest are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_origin: Option<super::Endpoint>,
 }
 impl HostedBrokerConfig {
     pub fn load(path: &Path) -> Result<Self> {
@@ -92,8 +98,11 @@ impl HostedBrokerConfig {
             serde_json::to_vec(&self.operator_ceiling.normalized()?)?.len() <= 48 * 1024,
             "operator network ceiling exceeds proof size bound"
         );
+        if let Some(origin) = &self.workspace_origin {
+            super::policy::validate_workspace_origin(origin)?;
+        }
         ensure!(
-            self.initial_ceiling.is_subset_of(&self.operator_ceiling)?,
+            self.initial_ceiling.is_subset_of(&self.ceiling()?)?,
             "initial network ceiling exceeds operator authority"
         );
         ensure!(
@@ -109,9 +118,14 @@ impl HostedBrokerConfig {
         }
         canonical_cidrs(&self.baseline_denied_cidrs)?;
         for endpoint in &self.initial_ceiling.normalized()?.tcp_allow {
-            self.check_host(&endpoint.host)?;
+            self.check_host(&endpoint.host, endpoint.port)?;
         }
         Ok(())
+    }
+    /// The operator ceiling with this launch's workspace grant.
+    pub fn ceiling(&self) -> Result<NetworkPolicy> {
+        self.operator_ceiling
+            .with_workspace_origin(self.workspace_origin.as_ref())
     }
     pub fn normalized(&self) -> Result<Self> {
         self.validate()?;
@@ -133,23 +147,30 @@ impl HostedBrokerConfig {
         digest(&self.normalized()?)
     }
     pub fn compile(&self, native: &SandboxPolicy) -> Result<NetworkPolicy> {
-        let result = compile_native(native, &self.operator_ceiling)?;
+        let result = compile_native_with_inspection(native, &self.ceiling()?)?;
         self.validate_policy(&result)?;
         Ok(result)
     }
     pub(super) fn validate_policy(&self, policy: &NetworkPolicy) -> Result<()> {
         ensure!(
-            policy.is_subset_of(&self.operator_ceiling)?
-                && policy.is_subset_of(&self.initial_ceiling)?,
+            policy.is_subset_of(&self.ceiling()?)? && policy.is_subset_of(&self.initial_ceiling)?,
             "network authorization exceeds immutable ceiling"
         );
         for endpoint in &policy.normalized()?.tcp_allow {
-            self.check_host(&endpoint.host)?;
+            self.check_host(&endpoint.host, endpoint.port)?;
         }
         Ok(())
     }
-    pub(super) fn check_host(&self, host: &str) -> Result<()> {
+    /// Refuse protected infrastructure names, except exactly the workspace grant.
+    pub(super) fn check_host(&self, host: &str, port: u16) -> Result<()> {
         let host = normalize_host(host)?;
+        if self
+            .workspace_origin
+            .as_ref()
+            .is_some_and(|origin| origin.host == host && origin.port == port)
+        {
+            return Ok(());
+        }
         for suffix in &self.protected_hostname_suffixes {
             let suffix = normalize_host(suffix)?;
             ensure!(
@@ -225,6 +246,17 @@ pub enum HostedControlRequest {
         expected_generation: u64,
         nonce: String,
     },
+    /// Install a gateway provider snapshot in the broker's credential
+    /// mediation and bind it to the launch's fenced guest address. It changes
+    /// no network authority, so the generation stays the same.
+    Credentials {
+        binding: BrokerBinding,
+        startup_epoch: String,
+        expected_generation: u64,
+        nonce: String,
+        guest_ip: std::net::Ipv4Addr,
+        snapshot: super::mediation::ProviderSnapshot,
+    },
 }
 impl HostedControlRequest {
     pub fn nonce(&self) -> &str {
@@ -232,7 +264,8 @@ impl HostedControlRequest {
             Self::Ready { nonce }
             | Self::Authorize { nonce, .. }
             | Self::Inspect { nonce, .. }
-            | Self::Stop { nonce, .. } => nonce,
+            | Self::Stop { nonce, .. }
+            | Self::Credentials { nonce, .. } => nonce,
         }
     }
     pub(super) fn expected(&self) -> Option<(&BrokerBinding, &str, u64)> {
@@ -251,6 +284,12 @@ impl HostedControlRequest {
                 ..
             }
             | Self::Stop {
+                binding,
+                startup_epoch,
+                expected_generation,
+                ..
+            }
+            | Self::Credentials {
                 binding,
                 startup_epoch,
                 expected_generation,
@@ -277,6 +316,10 @@ pub struct HostedControlResponse {
     pub authorization_expires_at_unix: u64,
     pub active_connections: usize,
     pub stopping: bool,
+    /// Placeholders and the public CA certificate for the guest, only in
+    /// answer to a credentials request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<super::mediation::GuestMaterial>,
 }
 
 pub(super) fn canonical_uuid(value: &str) -> Result<()> {

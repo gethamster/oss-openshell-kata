@@ -28,6 +28,7 @@ fn config() -> HostedBrokerConfig {
         protected_hostname_suffixes: vec!["internal.example.com".into()],
         baseline_denied_cidrs: vec!["10.0.0.0/8".into()],
         authorization_lease_secs: 30,
+        workspace_origin: None,
     }
 }
 fn inventory(generation: u64) -> InfrastructureInventory {
@@ -74,6 +75,7 @@ async fn fixture(
             answers,
             connects: connects.clone(),
         }),
+        None,
     )
     .await?;
     Ok((broker, connects))
@@ -653,6 +655,186 @@ async fn public_port_http_forwarding_keeps_every_destination_check() -> Result<(
         }
         assert_eq!(connects.load(Ordering::SeqCst), usize::from(allowed));
         broker.shutdown().await?;
+    }
+    Ok(())
+}
+
+fn credentials(
+    broker: &HostedBrokerHandle,
+    generation: u64,
+    guest_ip: &str,
+    snapshot: &[u8],
+) -> Result<HostedControlRequest> {
+    Ok(HostedControlRequest::Credentials {
+        binding: broker.config.binding.clone(),
+        startup_epoch: broker.startup_epoch.clone(),
+        expected_generation: generation,
+        nonce: uuid::Uuid::new_v4().to_string(),
+        guest_ip: guest_ip.parse()?,
+        snapshot: crate::network::mediation::ProviderSnapshot::encode(snapshot),
+    })
+}
+fn provider_snapshot(revision: u64, secret: &str) -> Vec<u8> {
+    use crate::proto::openshell::v1::{
+        GetSandboxProviderEnvironmentResponse, StaticCredentialBinding,
+        StaticCredentialEndpointBinding,
+    };
+    use prost::Message as _;
+    let mut response = GetSandboxProviderEnvironmentResponse {
+        provider_env_revision: revision,
+        supports_stable_placeholder_environment_keys: true,
+        ..Default::default()
+    };
+    response
+        .environment
+        .insert("OUR_GIT_TOKEN".into(), secret.into());
+    response.static_credential_bindings.insert(
+        "OUR_GIT_TOKEN".into(),
+        StaticCredentialBinding {
+            endpoints: vec![StaticCredentialEndpointBinding {
+                host: "example.com".into(),
+                port: 443,
+                path: "/git/**".into(),
+            }],
+            credential_identity: "system-provider-0123:token".into(),
+            workload_credential_handle: String::new(),
+        },
+    );
+    response.encode_to_vec()
+}
+
+#[tokio::test]
+async fn hosted_credentials_bind_one_guest_survive_reauthorization_and_end_at_stop() -> Result<()> {
+    const SECRET: &str = "our-git-REAL-TOKEN-NEVER-IN-GUEST";
+    let initial = inventory(1);
+    let config = config();
+    let mediation =
+        crate::network::mediation::Mediation::new(config.binding.sandbox_id.clone(), None, None)?;
+    let broker = bind_hosted_with_connector(
+        "127.0.0.1:0".parse()?,
+        config,
+        initial.clone(),
+        Arc::new(FakeConnector {
+            answers: vec!["8.8.4.4:443".parse()?],
+            connects: Arc::new(AtomicUsize::new(0)),
+        }),
+        Some(mediation),
+    )
+    .await?;
+    let installed = || {
+        broker
+            .broker
+            .as_ref()
+            .and_then(|handle| handle.mediation())
+            .map(|mediation| mediation.installed_revision())
+    };
+    // A stale generation or another process epoch installs nothing.
+    let snapshot = provider_snapshot(7, SECRET);
+    assert!(
+        broker
+            .request(credentials(&broker, 2, "10.176.0.9", &snapshot)?)
+            .await
+            .is_err()
+    );
+    let mut stale = credentials(&broker, 1, "10.176.0.9", &snapshot)?;
+    if let HostedControlRequest::Credentials { startup_epoch, .. } = &mut stale {
+        *startup_epoch = uuid::Uuid::new_v4().to_string();
+    }
+    assert!(broker.request(stale).await.is_err());
+    assert_eq!(installed(), Some(0));
+
+    let response = broker
+        .request(credentials(&broker, 1, "10.176.0.9", &snapshot)?)
+        .await?;
+    let material = response.material.expect("guest material");
+    assert_eq!(response.generation, 1, "credentials change no authority");
+    assert_eq!(material.sandbox_id, broker.config.binding.sandbox_id);
+    assert_eq!(material.withheld, None);
+    let placeholder = &material.environment["OUR_GIT_TOKEN"];
+    assert!(
+        !placeholder.contains(SECRET),
+        "the guest sees only a placeholder"
+    );
+    assert_eq!(installed(), Some(7));
+    // The binding never moves to another guest address.
+    assert!(
+        broker
+            .request(credentials(&broker, 1, "10.176.0.10", &snapshot)?)
+            .await
+            .is_err()
+    );
+
+    // A policy change re-authorizes the same launch and keeps the credentials.
+    broker
+        .request(request(&broker, 1, policy(), initial.clone()))
+        .await?;
+    broker
+        .request(request(&broker, 2, NetworkPolicy::default(), initial))
+        .await?;
+    assert_eq!(installed(), Some(7));
+
+    // Stop revokes them.
+    broker
+        .request(HostedControlRequest::Stop {
+            binding: broker.config.binding.clone(),
+            startup_epoch: broker.startup_epoch.clone(),
+            expected_generation: 3,
+            nonce: uuid::Uuid::new_v4().to_string(),
+        })
+        .await?;
+    assert_eq!(installed(), Some(0));
+    broker.shutdown().await
+}
+
+#[test]
+fn a_workspace_grant_admits_exactly_its_own_protected_host_and_port() -> Result<()> {
+    let own = Endpoint {
+        host: "team-a.internal.example.com".into(),
+        port: 443,
+    };
+    let granted = |origin: Option<Endpoint>| HostedBrokerConfig {
+        initial_ceiling: NetworkPolicy {
+            tcp_allow: vec![own.clone()],
+            ..Default::default()
+        },
+        workspace_origin: origin,
+        ..config()
+    };
+    // Without the grant, the host is outside the ceiling and protected.
+    assert!(granted(None).validate().is_err());
+    let config = granted(Some(own.clone()));
+    config.validate()?;
+    config.check_host("team-a.internal.example.com", 443)?;
+    for (host, port) in [
+        ("team-a.internal.example.com", 8443),
+        ("team-b.internal.example.com", 443),
+        ("service.internal.example.com", 443),
+    ] {
+        assert!(config.check_host(host, port).is_err(), "{host}:{port}");
+    }
+    assert!(
+        config
+            .validate_policy(&NetworkPolicy {
+                tcp_allow: vec![Endpoint {
+                    host: "team-b.internal.example.com".into(),
+                    port: 443,
+                }],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    // A grant is one exact public name: never a wildcard, address or bare label.
+    for origin in [
+        "*.example.com:443",
+        "10.0.0.1:443",
+        "localhost:443",
+        "team-a.example.com",
+        "team-a.example.com:0",
+    ] {
+        assert!(
+            crate::network::parse_workspace_origin(origin).is_err(),
+            "{origin}"
+        );
     }
     Ok(())
 }

@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
+/// The guest Secret key of the public proxy CA (runtime/kubernetes-init.sh).
+const GUEST_CA_FILE: &str = "openshell-ca.pem";
+
 pub(super) struct Launch<'a> {
     pub(super) sandbox: &'a str,
     pub(super) workspace: &'a str,
@@ -158,9 +161,19 @@ pub(super) async fn create(
             ))
             .await?;
     }
+    let mut guest_files = json!({"authorized_keys":store.key(launch.sandbox,"client_key.pub")?,
+        "host_key":store.key(launch.sandbox,"host_key")?});
+    // The guest trusts this launch's proxy CA for the destinations its broker
+    // inspects; the key stays in the broker's own Secret.
+    if let Some(certificate) = state
+        .broker
+        .as_ref()
+        .and_then(|binding| binding.ca_certificate.as_deref())
+    {
+        guest_files[GUEST_CA_FILE] = json!(certificate);
+    }
     client.apply(&json!({"apiVersion":"v1","kind":"Secret","metadata":manifest::metadata(&name,&namespace),
-        "type":"Opaque","stringData":{"authorized_keys":store.key(launch.sandbox,"client_key.pub")?,
-        "host_key":store.key(launch.sandbox,"host_key")?}})).await?;
+        "type":"Opaque","stringData":guest_files})).await?;
     let policies = client
         .required("networkpolicies", None, Some(&namespace))
         .await?;

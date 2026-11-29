@@ -29,13 +29,25 @@ pub(super) fn pod(binding: &Binding, expires: u64) -> Result<Value> {
         "automountServiceAccountToken":false,"enableServiceLinks":false,"restartPolicy":"Never","nodeSelector":{"pool":"trusted-services"},"dnsPolicy":"None","dnsConfig":{"nameservers":binding.resolver_nameservers,"searches":[],"options":[{"name":"ndots","value":"1"}]},"activeDeadlineSeconds":remaining,"terminationGracePeriodSeconds":5,
         "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,"fsGroup":10001,"seccompProfile":{"type":"RuntimeDefault"}},
         "initContainers":[{"name":"control-permissions","image":binding.image,"command":["sh","-ec","umask 077; mkdir /run/broker/private"],"resources":{"requests":{"cpu":"10m","memory":"16Mi","ephemeral-storage":"128Mi"},"limits":{"cpu":"100m","memory":"32Mi","ephemeral-storage":"128Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"control","mountPath":"/run/broker"}]}],
-        "containers":[{"name":"broker","image":binding.image,"command":["kata-network"],"args":["broker-hosted","--bind","$(POD_IP):3128","--config","/broker-config/config.json","--inventory","/broker-inventory/inventory.json","--control","/run/broker/private/control.sock"],
+        "containers":[{"name":"broker","image":binding.image,"command":["kata-network"],"args":["broker-hosted","--bind","$(POD_IP):3128","--config","/broker-config/config.json","--inventory","/broker-inventory/inventory.json","--control","/run/broker/private/control.sock","--ca","/broker-ca"],
         "env":[{"name":"POD_IP","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIP"}}}],
         "securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},
         "resources":{"requests":{"cpu":"100m","memory":"64Mi","ephemeral-storage":"128Mi"},"limits":{"cpu":"1","memory":"128Mi","ephemeral-storage":"128Mi"}},
-        "volumeMounts":[{"name":"control","mountPath":"/run/broker"},{"name":"config","mountPath":"/broker-config","readOnly":true},{"name":"inventory","mountPath":"/broker-inventory","readOnly":true}]}],
-        "volumes":[{"name":"control","emptyDir":{"medium":"Memory","sizeLimit":"1Mi"}},{"name":"config","configMap":{"name":binding.name,"defaultMode":292}},{"name":"inventory","configMap":{"name":format!("{}-inventory",binding.name),"defaultMode":292}}]}}),
+        "volumeMounts":[{"name":"control","mountPath":"/run/broker"},{"name":"config","mountPath":"/broker-config","readOnly":true},{"name":"inventory","mountPath":"/broker-inventory","readOnly":true},{"name":"ca","mountPath":"/broker-ca","readOnly":true}]}],
+        "volumes":[{"name":"control","emptyDir":{"medium":"Memory","sizeLimit":"1Mi"}},{"name":"config","configMap":{"name":binding.name,"defaultMode":292}},{"name":"inventory","configMap":{"name":format!("{}-inventory",binding.name),"defaultMode":292}},{"name":"ca","secret":{"secretName":ca_secret_name(binding),"defaultMode":288}}]}}),
     )
+}
+/// The Secret that holds this launch's proxy CA for its broker only.
+pub(super) fn ca_secret_name(binding: &Binding) -> String {
+    format!("{}-ca", binding.name)
+}
+/// The launch's proxy CA as the broker reads it (`Mediation::load_ca`). The
+/// key never leaves this Secret and the broker process.
+pub(super) fn ca_secret(binding: &Binding, key_pem: &str, certificate_pem: &str) -> Value {
+    let mut meta = metadata(binding);
+    meta["name"] = json!(ca_secret_name(binding));
+    json!({"apiVersion":"v1","kind":"Secret","metadata":meta,"type":"Opaque","immutable":true,
+        "stringData":{crate::network::mediation::CA_KEY_CREDENTIAL:key_pem,crate::network::mediation::CA_CERT_CREDENTIAL:certificate_pem}})
 }
 pub(super) fn configmap(
     binding: &Binding,

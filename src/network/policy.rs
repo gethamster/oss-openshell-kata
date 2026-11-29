@@ -224,6 +224,60 @@ impl ValidatedNetworkPolicy {
     }
 }
 
+/// The annotation an operator sets on a sandbox's Kubernetes namespace to grant
+/// that workspace one exact destination: its tenant's own host, `host:port`.
+pub const WORKSPACE_ORIGIN_ANNOTATION: &str = "openshell-kata.io/workspace-origin";
+
+/// A workspace grant is one exact public DNS name and a nonzero port, never an
+/// address literal, a wildcard or a single-label name.
+pub fn validate_workspace_origin(origin: &Endpoint) -> Result<()> {
+    if origin.port == 0
+        || normalize_host(&origin.host)? != origin.host
+        || !is_public_name(&origin.host)
+    {
+        bail!("workspace origin must be one exact public DNS name and port");
+    }
+    Ok(())
+}
+
+/// Parse a workspace grant annotation, `host:port`.
+pub fn parse_workspace_origin(value: &str) -> Result<Endpoint> {
+    let (host, port) = value
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("workspace origin must be host:port"))?;
+    let origin = Endpoint {
+        host: host.to_owned(),
+        port: port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("workspace origin port is invalid"))?,
+    };
+    validate_workspace_origin(&origin)?;
+    Ok(origin)
+}
+
+/// The workspace grant a Kubernetes namespace object carries, if any. An
+/// annotation that is present but malformed is refused, never ignored.
+pub fn workspace_origin_of(namespace: &serde_json::Value) -> Result<Option<Endpoint>> {
+    match &namespace["metadata"]["annotations"][WORKSPACE_ORIGIN_ANNOTATION] {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(value) => parse_workspace_origin(value).map(Some),
+        _ => bail!("workspace origin annotation must be a string"),
+    }
+}
+
+impl NetworkPolicy {
+    /// This ceiling with a workspace grant's one exact destination added.
+    pub fn with_workspace_origin(&self, origin: Option<&Endpoint>) -> Result<Self> {
+        let Some(origin) = origin else {
+            return Ok(self.clone());
+        };
+        validate_workspace_origin(origin)?;
+        let mut ceiling = self.clone();
+        ceiling.tcp_allow.push(origin.clone());
+        ceiling.normalized()
+    }
+}
+
 pub fn normalize_host(host: &str) -> Result<String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip.to_string());

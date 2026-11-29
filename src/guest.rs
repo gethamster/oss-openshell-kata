@@ -467,6 +467,7 @@ pub async fn verify_runtime(
         bail!("live Kubernetes runtime verification failed");
     }
     let proof: crate::hosted::RuntimeProof = serde_json::from_slice(&output.stdout)?;
+    let origin = workspace_origin(config, &sandbox.workspace).await?;
     proof.validate_for_profile(
         sandbox,
         config.guest_image.as_deref().unwrap_or(""),
@@ -475,7 +476,65 @@ pub async fn verify_runtime(
         config.hosted_network_config.as_deref(),
         &nonce,
         None,
+        origin.as_ref(),
     )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOrigin {
+    origin: Option<crate::network::Endpoint>,
+}
+
+fn origin_command(config: &Config, workspace: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(&config.lifecycle);
+    command
+        .args(&config.lifecycle_arg)
+        .arg("workspace-origin")
+        .arg(workspace)
+        .env_remove("OPENSHELL_KATA_NETWORK_POLICY_FILE")
+        .env_remove("OPENSHELL_KATA_RUNTIME_IDENTITY")
+        .stdin(Stdio::null());
+    command
+}
+
+fn decode_origin(output: &std::process::Output) -> Result<Option<crate::network::Endpoint>> {
+    if !output.status.success() {
+        bail!("workspace origin lookup failed");
+    }
+    let decoded: WorkspaceOrigin = serde_json::from_slice(&output.stdout)?;
+    if let Some(origin) = &decoded.origin {
+        crate::network::validate_workspace_origin(origin)?;
+    }
+    Ok(decoded.origin)
+}
+
+/// The operator's grant on a hosted workspace's namespace (its tenant's own
+/// host), read through the trusted launcher. None without brokered networking.
+pub fn workspace_origin_blocking(
+    config: &Config,
+    workspace: &str,
+) -> Result<Option<crate::network::Endpoint>> {
+    if config.hosted_network_config.is_none() {
+        return Ok(None);
+    }
+    decode_origin(&origin_command(config, workspace).output()?)
+}
+
+/// [`workspace_origin_blocking`] for asynchronous callers.
+pub async fn workspace_origin(
+    config: &Config,
+    workspace: &str,
+) -> Result<Option<crate::network::Endpoint>> {
+    if config.hosted_network_config.is_none() {
+        return Ok(None);
+    }
+    let output = bounded_output(
+        Command::from(origin_command(config, workspace)),
+        Duration::from_secs(15),
+    )
+    .await?;
+    decode_origin(&output)
 }
 
 fn private_json(value: &impl serde::Serialize) -> Result<tempfile::NamedTempFile> {
@@ -528,6 +587,7 @@ pub async fn enforce_hosted_network(
         bail!("hosted network authorization failed");
     }
     let proof: crate::hosted::RuntimeProof = serde_json::from_slice(&output.stdout)?;
+    let origin = workspace_origin(config, &sandbox.workspace).await?;
     proof.validate_for_profile(
         sandbox,
         config.guest_image.as_deref().unwrap_or(""),
@@ -536,6 +596,7 @@ pub async fn enforce_hosted_network(
         config.hosted_network_config.as_deref(),
         &nonce,
         Some(policy),
+        origin.as_ref(),
     )
 }
 

@@ -27,5 +27,6 @@ pub use guard::{
 };
 pub use policy::{
     Endpoint, InspectedEndpoint, Inspection, NetworkPolicy, RestAccess, ValidatedNetworkPolicy,
-    globally_routable, normalize_host,
+    WORKSPACE_ORIGIN_ANNOTATION, globally_routable, normalize_host, parse_workspace_origin,
+    validate_workspace_origin, workspace_origin_of,
 };

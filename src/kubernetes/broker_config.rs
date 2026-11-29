@@ -154,6 +154,10 @@ pub(super) struct Binding {
     pub response: Option<crate::network::HostedControlResponse>,
     pub uid: String,
     pub ip: String,
+    /// The public certificate of this launch's proxy CA. Its key is only in
+    /// the broker's Secret; the guest trusts the certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_certificate: Option<String>,
 }
 impl Binding {
     pub(super) fn validate(&self) -> Result<()> {

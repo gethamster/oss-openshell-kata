@@ -103,6 +103,7 @@ pub(crate) async fn from_path(control: &Path, path: &Path, action: &str) -> Resu
         (HostedControlRequest::Authorize { .. }, "authorize")
             | (HostedControlRequest::Inspect { .. }, "inspect")
             | (HostedControlRequest::Stop { .. }, "stop")
+            | (HostedControlRequest::Credentials { .. }, "credentials")
     );
     ensure!(matches, "hosted control action differs from command");
     send(control, request).await
@@ -153,11 +154,13 @@ pub(crate) async fn serve(
     config_path: &Path,
     inventory_path: &Path,
     control: &Path,
+    ca: Option<&Path>,
 ) -> Result<()> {
     let config: HostedBrokerConfig = read(config_path).await?;
     let inventory: InfrastructureInventory = read(inventory_path).await?;
+    let ca = super::super::mediation::Mediation::load_ca(ca)?;
     // Validate/start before binding control, so invalid authority leaves no socket.
-    let broker = bind_hosted_broker(address, config, inventory).await?;
+    let broker = bind_hosted_broker(address, config, inventory, ca).await?;
     let parent = control
         .parent()
         .context("hosted control directory required")?;

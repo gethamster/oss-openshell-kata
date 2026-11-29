@@ -175,11 +175,14 @@ impl Driver {
             .map(|path| {
                 let operator = crate::kubernetes::HostedNetworkConfig::load(path)?;
                 let selected = config.for_sandbox(sandbox);
+                let origin = crate::guest::workspace_origin_blocking(config, &sandbox.workspace)?;
                 crate::hosted::validate_brokered_request(
                     sandbox,
                     selected.guest_image.as_deref().unwrap_or(""),
                     &selected.resource_shape,
-                    &operator.operator_ceiling,
+                    &operator
+                        .operator_ceiling
+                        .with_workspace_origin(origin.as_ref())?,
                 )
             })
             .transpose()
@@ -692,6 +695,16 @@ mod watch_tests {
             "inventory_file":"/private/inventory.json"
         });
         std::fs::write(&network_path, serde_json::to_vec(&operator)?)?;
+        // The trusted launcher reports the operator's grant on tenant-a's namespace.
+        let lifecycle = root.path().join("lifecycle");
+        std::fs::write(
+            &lifecycle,
+            "#!/bin/sh\n[ \"$1 $2\" = 'workspace-origin tenant-a' ] || exit 1\necho '{\"origin\":{\"host\":\"team-a.example.com\",\"port\":443}}'\n",
+        )?;
+        std::fs::set_permissions(
+            &lifecycle,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
         let mut config = Config::parse_from([
             "openshell-kata",
             "--socket",
@@ -699,7 +712,7 @@ mod watch_tests {
             "--gateway-ca",
             "/private/ca",
             "--lifecycle",
-            "/private/lifecycle",
+            lifecycle.to_str().expect("path"),
             "--runtime-profile",
             "kubernetes",
             "--guest-network-cidr",
@@ -777,6 +790,48 @@ mod watch_tests {
         assert!(
             driver.hosted_network_for(&driver.config, &sandbox).is_err(),
             "owner cannot widen network authority"
+        );
+        // The tenant's own host, granted on its namespace, is admitted and
+        // inspected; another tenant's host is not.
+        let own = |host: &str| crate::proto::openshell::sandbox::v1::NetworkEndpoint {
+            host: host.into(),
+            port: 443,
+            protocol: "rest".into(),
+            enforcement: 1,
+            access: 2,
+            ..Default::default()
+        };
+        let rule = sandbox
+            .spec
+            .as_mut()
+            .expect("spec")
+            .policy
+            .as_mut()
+            .expect("policy")
+            .network_policies
+            .get_mut("npm")
+            .expect("rule");
+        rule.endpoints = vec![own("team-a.example.com")];
+        let granted = driver
+            .hosted_network_for(&driver.config, &sandbox)?
+            .expect("brokered network");
+        assert_eq!(granted.tls_inspect.len(), 1);
+        assert_eq!(granted.tls_inspect[0].host, "team-a.example.com");
+        driver.config.validate_request(&sandbox)?;
+        sandbox
+            .spec
+            .as_mut()
+            .expect("spec")
+            .policy
+            .as_mut()
+            .expect("policy")
+            .network_policies
+            .get_mut("npm")
+            .expect("rule")
+            .endpoints = vec![own("team-b.example.com")];
+        assert!(
+            driver.hosted_network_for(&driver.config, &sandbox).is_err(),
+            "another tenant's host is never admitted"
         );
         sandbox
             .spec

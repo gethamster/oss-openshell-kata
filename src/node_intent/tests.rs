@@ -49,6 +49,7 @@ pub(super) fn fixture() -> Result<(config::Config, Value, admission::Launch)> {
         protected_hostname_suffixes: vec![],
         baseline_denied_cidrs: vec![],
         authorization_lease_secs: 30,
+        workspace_origin: None,
     };
     let digest = broker_config.digest()?;
     let name = format!(
@@ -610,5 +611,58 @@ esac
         host::observe_network(&config, namespace).await.is_err(),
         "changed default gateway rejected"
     );
+    Ok(())
+}
+
+/// The broker's workspace grant must be exactly the one the operator set on the
+/// observed source namespace; a controller cannot add or change it.
+#[test]
+fn a_workspace_grant_holds_only_when_the_observed_namespace_carries_it() -> Result<()> {
+    let (config, guest, launch) = fixture()?;
+    let with = |origin: Option<&str>,
+                annotation: Option<&str>|
+     -> Result<(Value, admission::Launch)> {
+        let mut broker_config: HostedBrokerConfig = serde_json::from_str(
+            launch.configmap["data"]["config.json"]
+                .as_str()
+                .expect("config"),
+        )?;
+        broker_config.workspace_origin = origin
+            .map(crate::network::parse_workspace_origin)
+            .transpose()?;
+        let mut guest = guest.clone();
+        guest["metadata"]["annotations"]["openshell-kata.io/broker-config-sha256"] =
+            json!(broker_config.digest()?);
+        let mut changed = admission::Launch {
+            source_namespace: launch.source_namespace.clone(),
+            node: launch.node.clone(),
+            broker_namespace: launch.broker_namespace.clone(),
+            controller_namespace: launch.controller_namespace.clone(),
+            controllers: launch.controllers.clone(),
+            broker: launch.broker.clone(),
+            configmap: launch.configmap.clone(),
+        };
+        changed.configmap["data"]["config.json"] = json!(serde_json::to_string(&broker_config)?);
+        if let Some(annotation) = annotation {
+            changed.source_namespace["metadata"]["annotations"]
+                [crate::network::WORKSPACE_ORIGIN_ANNOTATION] = json!(annotation);
+        }
+        Ok((guest, changed))
+    };
+    let own = "team-a.example.com:443";
+    let (granted_guest, granted) = with(Some(own), Some(own))?;
+    admission::derive(&config, &granted_guest, &granted)?;
+    for (origin, annotation) in [
+        (Some(own), None),
+        (Some(own), Some("team-b.example.com:443")),
+        (Some("team-b.example.com:443"), Some(own)),
+        (None, Some(own)),
+    ] {
+        let (guest, launch) = with(origin, annotation)?;
+        assert!(
+            admission::derive(&config, &guest, &launch).is_err(),
+            "{origin:?} under {annotation:?}"
+        );
+    }
     Ok(())
 }

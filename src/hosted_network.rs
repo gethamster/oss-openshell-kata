@@ -3,7 +3,7 @@
 use crate::{
     hosted,
     kubernetes::HostedNetworkConfig,
-    network::{NetworkPolicy, compile_native},
+    network::{NetworkPolicy, compile_native_with_inspection},
     proto::openshell::{compute::v1::DriverSandbox, sandbox::v1 as s},
 };
 use anyhow::{Context, Result, ensure};
@@ -19,11 +19,24 @@ impl RuntimeNetwork {
         sandbox: &DriverSandbox,
         image: &str,
         shape: &crate::resource_shape::ResourceShape,
+        workspace_origin: Option<&crate::network::Endpoint>,
     ) -> Result<Self> {
         let operator = HostedNetworkConfig::load(path)?;
-        let initial =
-            hosted::validate_brokered_request(sandbox, image, shape, &operator.operator_ceiling)?;
+        let initial = hosted::validate_brokered_request(
+            sandbox,
+            image,
+            shape,
+            &operator
+                .operator_ceiling
+                .with_workspace_origin(workspace_origin)?,
+        )?;
         Ok(Self { initial })
+    }
+
+    /// Whether the admitted capability names an inspected destination, whose
+    /// provider credentials the hosted broker mediates.
+    pub(crate) fn inspects(&self) -> bool {
+        !self.initial.tls_inspect.is_empty()
     }
 
     pub(crate) fn compile(&self, snapshot: &s::GetSandboxConfigResponse) -> Result<NetworkPolicy> {
@@ -33,7 +46,7 @@ impl RuntimeNetwork {
                 && snapshot.policy_source == s::PolicySource::Sandbox as i32,
             "brokered networking requires an admitted sandbox policy without middleware"
         );
-        compile_native(
+        compile_native_with_inspection(
             snapshot
                 .policy
                 .as_ref()

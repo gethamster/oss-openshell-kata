@@ -37,8 +37,15 @@ pub(super) fn intent(state: &State, namespace: &Value, config: &Config) -> Resul
         &std::env::var_os("OPENSHELL_KATA_INITIAL_NETWORK_POLICY_FILE")
             .context("initial network policy file required")?,
     ))?;
+    // The operator's grant on this exact namespace generation, read here from
+    // the API, never from the adapter.
+    let workspace_origin = crate::network::workspace_origin_of(namespace)?;
     ensure!(
-        initial.is_subset_of(&config.operator_ceiling)?,
+        initial.is_subset_of(
+            &config
+                .operator_ceiling
+                .with_workspace_origin(workspace_origin.as_ref())?
+        )?,
         "initial network policy exceeds operator ceiling"
     );
     let network = HostedBrokerConfig {
@@ -55,6 +62,7 @@ pub(super) fn intent(state: &State, namespace: &Value, config: &Config) -> Resul
         protected_hostname_suffixes: config.protected_hostname_suffixes.clone(),
         baseline_denied_cidrs: config.baseline_denied_cidrs.clone(),
         authorization_lease_secs: config.authorization_lease_secs,
+        workspace_origin,
     };
     network.validate()?;
     let inventory: InfrastructureInventory = broker_config::read_json(&config.inventory_file)?;
@@ -77,6 +85,7 @@ pub(super) fn intent(state: &State, namespace: &Value, config: &Config) -> Resul
         response: None,
         uid: String::new(),
         ip: String::new(),
+        ca_certificate: None,
     };
     binding.validate()?;
     Ok(binding)
@@ -169,6 +178,26 @@ pub(super) async fn create_with_config(
             inventory,
         )?)
         .await?;
+    // A fresh proxy CA per launch: its key reaches only this broker's Secret,
+    // and the guest trusts its certificate.
+    let ca = openshell_supervisor_network::l7::tls::SandboxCa::generate()
+        .map_err(|_| anyhow::anyhow!("proxy CA generation failed"))?;
+    let key = ca
+        .private_key_pem()
+        .map_err(|_| anyhow::anyhow!("proxy CA key serialization failed"))?;
+    client
+        .apply(&broker_manifest::ca_secret(binding, &key, ca.cert_pem()))
+        .await?;
+    drop(key);
+    let binding = &Binding {
+        ca_certificate: Some(ca.cert_pem().to_owned()),
+        ..binding.clone()
+    };
+    let state = &State {
+        broker: Some(binding.clone()),
+        ..state.clone()
+    };
+    store.save(state)?;
     client
         .apply(&broker_manifest::pod(
             binding,
@@ -379,6 +408,54 @@ pub(super) async fn inspect(
     };
     exec(client, binding, "hosted-inspect", Some(&request), nonce).await
 }
+/// Install a gateway provider snapshot in the launch's broker for its verified
+/// guest, returning the guest's placeholders and the public proxy CA. The
+/// snapshot travels on kubectl's stdin, never on a command line.
+pub(super) async fn credentials(
+    client: &Client,
+    state: &State,
+    snapshot: &[u8],
+) -> Result<crate::network::mediation::GuestMaterial> {
+    let binding = state
+        .broker
+        .as_ref()
+        .context("sandbox has no network broker")?;
+    let guest_ip: std::net::Ipv4Addr = state
+        .host
+        .parse()
+        .context("verified guest address required")?;
+    ensure!(guest_ip.is_private(), "guest address must be private");
+    let previous = inspect(client, binding, &uuid::Uuid::new_v4().to_string()).await?;
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let request = HostedControlRequest::Credentials {
+        binding: previous.binding,
+        startup_epoch: previous.startup_epoch,
+        expected_generation: previous.generation,
+        nonce: nonce.clone(),
+        guest_ip,
+        snapshot: crate::network::mediation::ProviderSnapshot::encode(snapshot),
+    };
+    let response = exec(
+        client,
+        binding,
+        "hosted-credentials",
+        Some(&request),
+        &nonce,
+    )
+    .await?;
+    ensure!(
+        response.generation == previous.generation,
+        "credential installation changed broker authority"
+    );
+    let material = response
+        .material
+        .context("broker returned no provider material")?;
+    ensure!(
+        material.sandbox_id == state.sandbox_id,
+        "broker returned material for another sandbox"
+    );
+    Ok(material)
+}
 pub(super) async fn authorize(
     client: &Client,
     state: &State,
@@ -565,6 +642,7 @@ pub(super) async fn delete(client: &Client, binding: &Binding) -> Result<()> {
         ("networkpolicy", binding.name.clone()),
         ("configmap", binding.name.clone()),
         ("configmap", format!("{}-inventory", binding.name)),
+        ("secret", broker_manifest::ca_secret_name(binding)),
     ] {
         if let Some(resource) = client
             .get(kind, Some(&name), Some(&binding.namespace))

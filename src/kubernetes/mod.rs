@@ -46,6 +46,12 @@ enum Action {
     Stop,
     Delete,
     Abort,
+    /// Install a provider snapshot read from stdin in the broker; print the
+    /// guest material.
+    Credentials,
+    /// Print the operator's grant on the workspace's namespace:
+    /// `{"origin": {"host","port"} | null}`. The argument is the workspace.
+    WorkspaceOrigin,
     EnsureWorkspace,
     DeleteWorkspace,
     ReapExpired,
@@ -79,6 +85,14 @@ pub async fn run() -> Result<()> {
         return reaper::run(&client, &arguments.sandbox, arguments.once).await;
     }
     ensure!(!arguments.once, "--once is only valid for reap-expired");
+    if matches!(arguments.action, Action::WorkspaceOrigin) {
+        let namespace = policy::namespace(&arguments.sandbox)?;
+        let observed = client.required("namespace", Some(&namespace), None).await?;
+        policy::check_namespace(&observed, &arguments.sandbox)?;
+        let origin = crate::network::workspace_origin_of(&observed)?;
+        println!("{}", serde_json::json!({ "origin": origin }));
+        return Ok(());
+    }
     if matches!(
         arguments.action,
         Action::EnsureWorkspace | Action::DeleteWorkspace
@@ -181,6 +195,19 @@ pub async fn run() -> Result<()> {
             }
             serde_json::json!({})
         }
+        Action::Credentials => {
+            let state = state.context("missing retained runtime identity")?;
+            ensure!(
+                state.broker.is_some(),
+                "provider credentials require the brokered network profile"
+            );
+            let snapshot = provider_snapshot().await?;
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let (verified, _) =
+                proof::verify_with_nonce(&client, &state, &storage_class()?, &network()?, &nonce)
+                    .await?;
+            serde_json::to_value(broker::credentials(&client, &verified, &snapshot).await?)?
+        }
         Action::Abort => {
             let nonce = arguments
                 .proof_nonce
@@ -191,7 +218,10 @@ pub async fn run() -> Result<()> {
             }
             serde_json::json!({})
         }
-        Action::EnsureWorkspace | Action::DeleteWorkspace | Action::ReapExpired => {
+        Action::EnsureWorkspace
+        | Action::DeleteWorkspace
+        | Action::ReapExpired
+        | Action::WorkspaceOrigin => {
             unreachable!("workspace action handled before state access")
         }
     };
@@ -261,4 +291,20 @@ async fn workspace(client: &client::Client, workspace: &str, action: Action) -> 
         );
     }
     Ok(())
+}
+
+/// The bounded provider snapshot on stdin; it carries credentials.
+async fn provider_snapshot() -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let limit = crate::network::mediation::MAX_SNAPSHOT_BYTES;
+    let mut snapshot = Vec::new();
+    tokio::io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut snapshot)
+        .await?;
+    ensure!(
+        snapshot.len() <= limit,
+        "provider snapshot exceeds its size limit"
+    );
+    Ok(snapshot)
 }
