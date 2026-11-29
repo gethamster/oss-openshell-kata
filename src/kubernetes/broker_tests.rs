@@ -364,7 +364,10 @@ case "$*" in
 *"hosted-ready"*) for arg do last="$arg"; done; sed "s/CHALLENGE/$last/g" "$root/response.json";;
 *"hosted-inspect"*|*"hosted-stop"*|*"hosted-authorize"*) cat > "$root/request.json"; nonce=$(sed -n 's/.*"nonce":"\([^"]*\)".*/\1/p' "$root/request.json"); response=response; case "$*" in *hosted-stop*) response=stop;; *hosted-authorize*) response=authorize;; esac; sed "s/CHALLENGE/$nonce/g" "$root/$response.json"; if test -f "$root/replacement.json"; then cp "$root/replacement.json" "$root/pod.json"; fi;;
 *"delete --raw "*) cat > "$root/delete.json"; rm "$root/pod.json";;
-*"get networkpolicy "*|*"get configmap "*|*"get secret "*) :;;
+*"get secret "*) if test -f "$root/secret.json"; then cat "$root/secret.json"; fi;;
+*"delete secret "*) rm -f "$root/secret.json";;
+*"get networkpolicy "*|*"get configmap "*) :;;
+*"create -f -"*) cat > "$root/created.json";;
 *"apply "*) cat > "$root/applied.json"; case "$(cat "$root/applied.json")" in *'"kind":"Pod"'*) cp "$root/bootpod.json" "$root/pod.json";; esac;;
 *) exit 1;;
 esac
@@ -488,6 +491,66 @@ async fn broker_creation_persists_uid_and_starts_without_network_authority() {
     let calls = std::fs::read_to_string(f.root.join("calls")).expect("calls");
     assert!(calls.contains("hosted-ready"));
     assert!(!calls.contains("hosted-authorize"));
+    // The launch's proxy CA is created, never server-side applied, as one
+    // immutable broker-owned Secret; the binding keeps only its certificate.
+    let secret: Value =
+        serde_json::from_slice(&std::fs::read(f.root.join("created.json")).expect("created"))
+            .expect("secret");
+    assert_eq!(secret["kind"], "Secret");
+    assert_eq!(secret["immutable"], true);
+    assert_eq!(secret["metadata"]["name"], format!("{}-ca", f.binding.name));
+    let keys: Vec<_> = secret["stringData"]
+        .as_object()
+        .expect("data")
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(keys, ["proxy-ca-cert", "proxy-ca-key"]);
+    let certificate = retained_certificate(&store);
+    assert_eq!(secret["stringData"]["proxy-ca-cert"], certificate);
+    assert!(calls.contains("create -f -"));
+}
+#[tokio::test]
+async fn a_retried_launch_replaces_only_its_own_leftover_proxy_ca_secret() {
+    for (labels, created) in [
+        (broker_manifest::labels(&bound()), true),
+        (
+            json!({"app.kubernetes.io/managed-by": "someone-else"}),
+            false,
+        ),
+    ] {
+        let f = Mock::new();
+        let store = super::store::Store::new(&f.root.join("state")).expect("store");
+        let folder = store.folder("sandbox").expect("folder");
+        let mut state = state_for(&f, &folder);
+        let b = state.broker.as_mut().expect("broker");
+        b.uid.clear();
+        b.ip.clear();
+        b.response = None;
+        std::fs::rename(f.root.join("pod.json"), f.root.join("bootpod.json")).expect("pending");
+        std::fs::write(
+            f.root.join("secret.json"),
+            serde_json::to_vec(&json!({"metadata": {"labels": labels}})).expect("json"),
+        )
+        .expect("leftover");
+        let result = super::broker::create_with_config(&f.client, &store, &state, &config()).await;
+        assert_eq!(result.is_ok(), created);
+        assert_eq!(f.root.join("created.json").exists(), created);
+        let calls = std::fs::read_to_string(f.root.join("calls")).expect("calls");
+        assert_eq!(calls.contains("delete secret"), created);
+    }
+}
+fn retained_certificate(store: &super::store::Store) -> String {
+    store
+        .read("sandbox")
+        .expect("read")
+        .expect("state")
+        .broker
+        .expect("broker")
+        .ca_certificate
+        .expect("certificate")
 }
 #[tokio::test]
 async fn authorization_refreshes_inventory_and_binds_the_cas_acknowledgement() {

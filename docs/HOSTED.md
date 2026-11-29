@@ -223,7 +223,7 @@ snapshot with the launcher's `credentials` action, which verifies the guest and
 sends `hosted-credentials` to its broker on kubectl's stdin. The broker binds the
 verified guest address once, keeps the real values, and returns placeholders and
 the CA certificate. A policy change keeps installed credentials; Stop revokes
-them. The controller needs `get`, `create` and `delete` on Secrets in
+them. The launcher creates the Secret (never patches it) and replaces only its own leftover on a retry, so the controller needs exactly `get`, `create` and `delete` on Secrets in
 `openshell-network`.
 
 An operator may grant one workspace exactly one more destination, its tenant's

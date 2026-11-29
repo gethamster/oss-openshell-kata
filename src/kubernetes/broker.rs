@@ -185,8 +185,21 @@ pub(super) async fn create_with_config(
     let key = ca
         .private_key_pem()
         .map_err(|_| anyhow::anyhow!("proxy CA key serialization failed"))?;
+    // The Secret is immutable and holds a fresh key, so a retried launch
+    // replaces its own leftover first. Create needs no patch permission.
+    let secret = broker_manifest::ca_secret_name(binding);
+    if let Some(existing) = client
+        .get("secret", Some(&secret), Some(&binding.namespace))
+        .await?
+    {
+        ensure!(
+            existing["metadata"]["labels"] == broker_manifest::labels(binding),
+            "refusing to replace a foreign proxy CA Secret"
+        );
+        client.delete("secret", &secret, &binding.namespace).await?;
+    }
     client
-        .apply(&broker_manifest::ca_secret(binding, &key, ca.cert_pem()))
+        .create(&broker_manifest::ca_secret(binding, &key, ca.cert_pem()))
         .await?;
     drop(key);
     let binding = &Binding {

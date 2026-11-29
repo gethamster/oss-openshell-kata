@@ -518,7 +518,38 @@ pub fn workspace_origin_blocking(
     if config.hosted_network_config.is_none() {
         return Ok(None);
     }
-    decode_origin(&origin_command(config, workspace).output()?)
+    decode_origin(&bounded_blocking_output(
+        origin_command(config, workspace),
+        ORIGIN_LOOKUP_DEADLINE,
+    )?)
+}
+
+/// How long a workspace grant lookup may take before admission fails closed.
+const ORIGIN_LOOKUP_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Run a short operator command to completion within `deadline`; a command
+/// still running at the deadline is killed and refused.
+fn bounded_blocking_output(
+    mut command: std::process::Command,
+    deadline: Duration,
+) -> Result<std::process::Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running guest lifecycle")?;
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output().context("running guest lifecycle");
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("runtime command deadline exceeded");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// [`workspace_origin_blocking`] for asynchronous callers.
@@ -636,5 +667,24 @@ mod tests {
         command.arg("10");
         let result = bounded_output(command, Duration::from_millis(20)).await;
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod origin_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_hung_lookup_is_killed_and_refused_at_its_deadline() -> Result<()> {
+        let mut hung = std::process::Command::new("/bin/sh");
+        hung.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert!(bounded_blocking_output(hung, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut quick = std::process::Command::new("/bin/sh");
+        quick.args(["-c", "echo '{\"origin\":null}'"]);
+        let output = bounded_blocking_output(quick, Duration::from_secs(5))?;
+        assert_eq!(decode_origin(&output)?, None);
+        Ok(())
     }
 }
