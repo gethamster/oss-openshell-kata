@@ -247,7 +247,8 @@ pub(super) async fn release(generation: &str) -> Result<()> {
     billing.publish(&value).await
 }
 
-/// Retry buffered receipts and close generations only after an authoritative absence check.
+/// Retry buffered receipts and close generations only after an authoritative absence check:
+/// the sandbox's pod is missing, or it now runs a newer generation.
 pub(super) async fn reconcile(client: &Client, workspace: &str, _pods: &[Value]) -> Result<()> {
     let Some(billing) = Billing::configured()? else {
         return Ok(());
@@ -278,11 +279,18 @@ pub(super) async fn reconcile(client: &Client, workspace: &str, _pods: &[Value])
                 Some(&policy::namespace(workspace)?),
             )
             .await?;
-        if pod.is_none() {
+        if generation_gone(pod.as_ref(), generation) {
             release(generation).await?;
         }
     }
     Ok(())
+}
+
+/// A billed generation is gone when no pod has its sandbox's name, or when the pod by that
+/// name carries another launch generation: the sandbox was replaced, and a replaced
+/// generation never comes back.
+fn generation_gone(pod: Option<&Value>, generation: &str) -> bool {
+    pod.is_none_or(|pod| pod["metadata"]["annotations"][lease::NONCE] != generation)
 }
 
 #[cfg(test)]
@@ -302,6 +310,101 @@ mod tests {
                 reserved["memoryBytes"].as_i64()
             ),
             (Some(8000), Some(16_i64 << 30))
+        );
+    }
+
+    #[test]
+    fn a_replaced_generation_is_gone() {
+        const OLD: &str = "00000000-0000-4000-8000-000000000001";
+        const NEW: &str = "00000000-0000-4000-8000-000000000002";
+        let pod = |nonce: &str| serde_json::json!({"metadata":{"annotations":{(super::lease::NONCE):nonce}}});
+        assert!(super::generation_gone(None, OLD));
+        assert!(!super::generation_gone(Some(&pod(OLD)), OLD));
+        assert!(super::generation_gone(Some(&pod(NEW)), OLD));
+        assert!(super::generation_gone(
+            Some(&serde_json::json!({"metadata":{}})),
+            OLD
+        ));
+    }
+
+    #[test]
+    fn reconcile_releases_a_generation_replaced_under_the_same_name() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "KATA_BILLING_REPLACED_TEST_CHILD";
+        const OLD: &str = "00000000-0000-4000-8000-000000000001";
+        const NEW: &str = "00000000-0000-4000-8000-000000000002";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = std::path::Path::new(&dir);
+            let client = super::Client {
+                context: None,
+                program: dir.join("kubectl"),
+            };
+            // The release is sent to an address that refuses it, so the pass fails after it
+            // marked the old generation released; the next pass sends it again.
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(super::reconcile(&client, "1h31c", &[]));
+            assert!(result.is_err(), "the release is attempted");
+            let saved: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join("outbox").join(format!("{OLD}.json"))).expect("receipt"),
+            )
+            .expect("receipt json");
+            assert!(saved["releasedAt"].is_string(), "{saved}");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outbox = dir.path().join("outbox");
+        std::fs::create_dir(&outbox).expect("outbox");
+        std::fs::write(
+            outbox.join(format!("{OLD}.json")),
+            serde_json::to_vec(
+                &serde_json::json!({"resourceId":"1h31c","generation":OLD,"sandboxId":"id",
+                "cpuMillis":2000,"memoryBytes":4_i64<<30,"allocatedAt":"2026-01-01T00:00:00Z",
+                "observedAt":"2026-01-01T00:10:00Z","releasedAt":null,"docker":true}),
+            )
+            .expect("receipt"),
+        )
+        .expect("receipt");
+        // The sandbox's pod is still there by name, but it runs the new generation.
+        let kubectl = dir.path().join("kubectl");
+        std::fs::write(
+            &kubectl,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *\"get pod \"*) printf '%s' '{}' ;;\n  *) exit 1 ;;\nesac\n",
+                serde_json::json!({"metadata":{"annotations":{(super::lease::NONCE):NEW,(super::lease::SANDBOX):"id"}}})
+            ),
+        )
+        .expect("kubectl");
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700))
+            .expect("executable");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "t".repeat(32)).expect("token");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({
+                "url":"https://127.0.0.1:9","token_file":token,"outbox_dir":outbox}))
+            .expect("config"),
+        )
+        .expect("config");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "kubernetes::billing::tests::reconcile_releases_a_generation_replaced_under_the_same_name",
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .env("OPENSHELL_KATA_BILLING_CONFIG", &config)
+            .output()
+            .expect("fresh billing process");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
