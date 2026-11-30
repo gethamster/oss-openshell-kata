@@ -21,7 +21,7 @@ pub(super) async fn run(
     // This dedicated controller never registers children with Tokio's reaper.
     // Until this function calls wait, each direct child PID remains reserved
     // by the kernel, including after exit. No other thread reaps these children.
-    let mut child = std::process::Command::new(&command[0])
+    let child = std::process::Command::new(&command[0])
         .args(&command[1..])
         .env("OPENSHELL_WORKSPACE_COMMAND_ID", id)
         .env("OPENSHELL_WORKSPACE_ROOT", &workspace.root)
@@ -30,6 +30,10 @@ pub(super) async fn run(
         .stderr(Stdio::inherit())
         .spawn()
         .context("spawn workspace command")?;
+    let command_pid = Pid::from_raw(i32::try_from(child.id())?).context("workspace command PID")?;
+    // The command is reaped below by PID, never through `child`, which then
+    // only owns its handle. Dropping a std Child neither waits nor signals.
+    drop(child);
     loop {
         let requested = match super::read_record(workspace, &format!("{id}.cancel")) {
             Ok(Some(record)) if &record != expected => {
@@ -50,10 +54,32 @@ pub(super) async fn run(
             super::replace_record(workspace, &format!("{id}.cancel-ack"), expected)?;
             return Ok(137);
         }
-        if let Some(status) = child.try_wait()? {
-            return Ok(exit_code(status));
+        if let Some(code) = reap_exited(command_pid)? {
+            return Ok(code);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Reap every exited child, including orphans adopted as subreaper, so a
+/// killed background process never stays a zombie while the command runs.
+/// Returns the command's exit code once the command itself has been reaped.
+/// Reaping runs only here and in `stop_children`, never concurrently with
+/// the `/proc` scan that picks PIDs to signal.
+fn reap_exited(command: Pid) -> Result<Option<i32>> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut command_exit = None;
+    loop {
+        match wait(WaitOptions::NOHANG) {
+            Ok(Some((pid, status))) if pid == command => {
+                command_exit = Some(exit_code(std::process::ExitStatus::from_raw(
+                    status.as_raw(),
+                )));
+            }
+            Ok(Some(_)) | Err(Errno::INTR) => {}
+            Ok(None) | Err(Errno::CHILD) => return Ok(command_exit),
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 

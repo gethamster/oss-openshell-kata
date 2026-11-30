@@ -81,7 +81,9 @@ controller, including its retained PID and start identity. The controller verifi
 that identity against its own launch record and acknowledges only after draining
 its descendants. This does not require cross-process executable inspection.
 The controller retains orphaned descendants as a Linux subreaper,
-signals only its own unreaped children, and waits for all of them to exit. It
+reaps any that exit while the command runs (so a killed background process never
+remains a zombie), signals only its own unreaped children, and waits for all of
+them to exit. It
 requires neither pidfds nor process-group signals, which normal OpenShell
 workloads prohibit. A failed drain retains evidence and blocks frozen export.
 A later `quiesce` can reconcile it only after a fresh scan proves the entire process

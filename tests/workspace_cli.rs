@@ -340,6 +340,71 @@ mod linux {
         );
     }
 
+    fn stat_fields(pid: &str) -> Option<Vec<String>> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        Some(fields.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn controller_reaps_killed_orphans_and_keeps_its_command_exit_code() {
+        let root = tempfile::tempdir().expect("workspace");
+        let marker = root.path().join("orphan-pid");
+        let finish = root.path().join("finish");
+        let id = Uuid::new_v4().to_string();
+        // The inner shell exits at once, so its background sleep is orphaned
+        // and adopted by the controller, which is the session's subreaper.
+        let child = spawn(
+            root.path(),
+            &id,
+            &[
+                "sh",
+                "-c",
+                r#"sh -c 'sleep 60 & echo $! > "$1"' sh "$1"
+while [ ! -e "$2" ]; do sleep 0.05; done
+exit 7"#,
+                "sh",
+                marker.to_str().expect("path"),
+                finish.to_str().expect("path"),
+            ],
+        );
+        let record_path = root.path().join(format!(".system-processes/{id}.json"));
+        wait_for(&marker);
+        wait_for(&record_path);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).expect("record")).expect("JSON");
+        let controller = record["pid"].as_u64().expect("controller PID").to_string();
+        let orphan = fs::read_to_string(&marker).expect("orphan PID");
+        let orphan = orphan.trim();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stat_fields(orphan).expect("orphan running")[1] != controller {
+            assert!(Instant::now() < deadline, "orphan was not adopted");
+            thread::sleep(Duration::from_millis(10));
+        }
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(orphan.parse().expect("PID")).expect("PID"),
+            rustix::process::Signal::KILL,
+        )
+        .expect("kill orphan");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(fields) = stat_fields(orphan) {
+            assert!(
+                Instant::now() < deadline,
+                "killed orphan remains in state {}",
+                fields[0]
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&finish, b"").expect("let command finish");
+        let output = child.wait_with_output().expect("command result");
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn forged_cancel_request_never_acknowledges_or_becomes_quiescent() {
         let root = tempfile::tempdir().expect("workspace");
