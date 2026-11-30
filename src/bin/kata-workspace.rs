@@ -22,6 +22,11 @@ enum Operation {
         id: String,
     },
     Capabilities,
+    /// The redacted Docker command that made a capability request, as a JSON string, or
+    /// null when the request recorded none (it is older) or is gone.
+    CapabilityCommand {
+        id: String,
+    },
     Quiesce,
     QuiesceExport,
     Hold {
@@ -147,6 +152,13 @@ async fn execute(cli: Cli) -> Result<i32> {
             println!(
                 "{}",
                 serde_json::to_string(&workspace::pending(&workspace)?)?
+            );
+            Ok(0)
+        }
+        Operation::CapabilityCommand { id } => {
+            println!(
+                "{}",
+                serde_json::to_string(&workspace::capability_command(&workspace, &id)?)?
             );
             Ok(0)
         }
