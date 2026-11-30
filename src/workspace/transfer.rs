@@ -100,32 +100,49 @@ fn link_target(name: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The kind of a runtime-only file a move leaves out (decision
+/// docker-move-copy-skips-sockets-and-pipes): it exists only while a process holds it
+/// open, so it cannot be carried to another sandbox.
+fn special_kind(file_type: cap_std::fs::FileType) -> Option<&'static str> {
+    use cap_std::fs::FileTypeExt;
+    if file_type.is_socket() {
+        Some("socket")
+    } else if file_type.is_fifo() {
+        Some("fifo")
+    } else if file_type.is_char_device() {
+        Some("character device")
+    } else if file_type.is_block_device() {
+        Some("block device")
+    } else {
+        None
+    }
+}
+
 /// Export files, directories and confined relative symlinks in canonical order,
-/// leaving out rebuildable build output (see [`rebuildable`]). The byte and entry
-/// limits apply to what is left.
-pub fn export(workspace: &Workspace, output: impl Write) -> Result<()> {
+/// leaving out rebuildable build output (see [`rebuildable`]) and runtime-only special
+/// files (see [`special_kind`]), each of which is named on its own line in `log`. The
+/// byte and entry limits apply to what is left.
+pub fn export(workspace: &Workspace, output: impl Write, mut log: impl Write) -> Result<()> {
     super::process::verify_frozen_export(workspace)?;
-    let mut archive = tar::Builder::new(output);
-    let mut entries = 0;
-    let mut bytes = 0;
-    export_dir(
-        &workspace.directory,
-        Path::new(""),
-        &mut archive,
-        &mut entries,
-        &mut bytes,
-    )?;
-    archive.finish()?;
+    let mut state = Export {
+        archive: tar::Builder::new(output),
+        log: &mut log,
+        entries: 0,
+        bytes: 0,
+    };
+    export_dir(&workspace.directory, Path::new(""), &mut state)?;
+    state.archive.finish()?;
     Ok(())
 }
 
-fn export_dir<W: Write>(
-    directory: &Dir,
-    prefix: &Path,
-    archive: &mut tar::Builder<W>,
-    entries: &mut usize,
-    bytes: &mut u64,
-) -> Result<()> {
+struct Export<'a, W: Write> {
+    archive: tar::Builder<W>,
+    log: &'a mut dyn Write,
+    entries: usize,
+    bytes: u64,
+}
+
+fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W>) -> Result<()> {
     let mut names = directory
         .entries()?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -141,9 +158,16 @@ fn export_dir<W: Write>(
         if metadata.is_dir() && rebuildable(&full, name, &names) {
             continue;
         }
-        *entries += 1;
+        if let Some(kind) = special_kind(metadata.file_type()) {
+            writeln!(
+                state.log,
+                "kata-workspace: skipped {kind} /sandbox/{full}: it exists only at runtime and cannot move"
+            )?;
+            continue;
+        }
+        state.entries += 1;
         ensure!(
-            *entries <= MAX_ENTRIES,
+            state.entries <= MAX_ENTRIES,
             "workspace archive entry limit exceeded"
         );
         let mut header = tar::Header::new_ustar();
@@ -154,14 +178,10 @@ fn export_dir<W: Write>(
         if metadata.is_dir() {
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
-            archive.append_data(&mut header, &full, std::io::empty())?;
-            export_dir(
-                &directory.open_dir_nofollow(name)?,
-                Path::new(&full),
-                archive,
-                entries,
-                bytes,
-            )?;
+            state
+                .archive
+                .append_data(&mut header, &full, std::io::empty())?;
+            export_dir(&directory.open_dir_nofollow(name)?, Path::new(&full), state)?;
         } else if metadata.file_type().is_symlink() {
             // `read_link_contents`: `read_link` refuses an absolute target outright.
             let target = directory.read_link_contents(name)?;
@@ -171,13 +191,20 @@ fn export_dir<W: Write>(
             header.set_mode(0o777);
             // `append_link` writes a GNU long-link record for a target that does not
             // fit the USTAR field, as `append_data` does for a long path.
-            archive.append_link(&mut header, &full, &target)?;
+            state.archive.append_link(&mut header, &full, &target)?;
         } else {
-            ensure!(metadata.is_file(), "workspace contains a special file");
-            *bytes = bytes
+            ensure!(
+                metadata.is_file(),
+                "workspace contains an unknown file type"
+            );
+            state.bytes = state
+                .bytes
                 .checked_add(metadata.len())
                 .context("workspace archive size overflow")?;
-            ensure!(*bytes <= MAX_BYTES, "workspace archive byte limit exceeded");
+            ensure!(
+                state.bytes <= MAX_BYTES,
+                "workspace archive byte limit exceeded"
+            );
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
             let file = directory.open_with(name, &options)?;
@@ -188,7 +215,7 @@ fn export_dir<W: Write>(
             );
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(actual.len());
-            archive.append_data(&mut header, &full, file)?;
+            state.archive.append_data(&mut header, &full, file)?;
         }
     }
     Ok(())
