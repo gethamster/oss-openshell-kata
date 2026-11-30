@@ -1,0 +1,23 @@
+OpenShell Kata (Hamster's microVM compute driver for OpenShell)
+Copyright 2026 Hamster.
+
+This repository holds Hamster's compute driver that runs each OpenShell sandbox
+as its own microVM. It is built against OpenShell
+(https://github.com/ai-openshell/openshell, formerly NVIDIA/OpenShell).
+
+OpenShell was created by NVIDIA:
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under the Apache License, Version 2.0 (see LICENSE-UPSTREAM).
+
+- proto/ is a byte-for-byte copy of the OpenShell v0.1.6 protocol files, with
+  its own licence and provenance (proto/LICENSE, proto/UPSTREAM,
+  proto/SHA256SUMS).
+- Files that keep an NVIDIA copyright header were derived from OpenShell and
+  modified by Hamster. The Git history records each change and its author.
+
+Everything else is Copyright 2026 Hamster and licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+The driver runs Kata Containers (https://katacontainers.io), containerd,
+Docker and Lima as separate programs; they are not included in this
+repository and keep their own licences.

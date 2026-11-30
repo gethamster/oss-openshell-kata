@@ -345,7 +345,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime")
-                .block_on(super::reconcile(&client, "1h31c", &[]));
+                .block_on(super::reconcile(&client, "example-tenant", &[]));
             assert!(result.is_err(), "the release is attempted");
             let saved: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(dir.join("outbox").join(format!("{OLD}.json"))).expect("receipt"),
@@ -360,7 +360,7 @@ mod tests {
         std::fs::write(
             outbox.join(format!("{OLD}.json")),
             serde_json::to_vec(
-                &serde_json::json!({"resourceId":"1h31c","generation":OLD,"sandboxId":"id",
+                &serde_json::json!({"resourceId":"example-tenant","generation":OLD,"sandboxId":"id",
                 "cpuMillis":2000,"memoryBytes":4_i64<<30,"allocatedAt":"2026-01-01T00:00:00Z",
                 "observedAt":"2026-01-01T00:10:00Z","releasedAt":null,"docker":true}),
             )

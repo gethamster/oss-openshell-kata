@@ -10,8 +10,8 @@ mod policy;
 mod proxy;
 
 /// Policy features of this broker that an older one refuses, declared for
-/// release tooling. oss-sre reads this exact line from the `kata-network`
-/// binary (`scripts/standalone_release.py`) and writes
+/// release tooling. The release tooling reads this exact line from the
+/// `kata-network` binary and writes
 /// `allow_uninspected_credentials` into a Kata placement policy only for a
 /// driver that declares it. `kata-network --help` prints it. Never remove or
 /// reword a line while the feature is supported; add one line per feature.
