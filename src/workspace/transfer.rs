@@ -5,6 +5,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions, Permissions, PermissionsExt};
 use std::{
     collections::BTreeSet,
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     path::{Component, Path},
 };
@@ -15,6 +16,26 @@ const MAX_WIRE: u64 = MAX_BYTES + 128 * 1024 * 1024;
 /// Linux `PATH_MAX`. A path or link target past the USTAR fields travels in a GNU
 /// long-name or long-link record; a checkout's `node_modules` goes well past 255.
 const MAX_PATH_BYTES: usize = 4096;
+
+/// Folders under `/sandbox` that a tool recreates on demand (decision
+/// docker-move-copy-leaves-out-rebuildable-caches): package and tool caches.
+const REBUILDABLE_PATHS: [&str; 5] = [
+    ".cache",
+    ".cargo/registry",
+    ".cargo/git",
+    ".npm/_cacache",
+    ".bun/install/cache",
+];
+
+/// Whether a directory is rebuildable output a move leaves out: a fixed cache path, a
+/// `target` folder beside a `Cargo.toml`, or a `node_modules` beside a `package.json`.
+/// Only real directories qualify; a link of the same name still moves as link text.
+fn rebuildable(full: &str, name: &OsStr, siblings: &[OsString]) -> bool {
+    let beside = |manifest: &str| siblings.iter().any(|sibling| sibling == manifest);
+    REBUILDABLE_PATHS.contains(&full)
+        || (name == "target" && beside("Cargo.toml"))
+        || (name == "node_modules" && beside("package.json"))
+}
 
 fn reserved(name: &str) -> bool {
     name == ".system-processes" || name == ".system-quiesced" || name.starts_with(".system-import-")
@@ -79,7 +100,9 @@ fn link_target(name: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Export files, directories and confined relative symlinks in canonical order.
+/// Export files, directories and confined relative symlinks in canonical order,
+/// leaving out rebuildable build output (see [`rebuildable`]). The byte and entry
+/// limits apply to what is left.
 pub fn export(workspace: &Workspace, output: impl Write) -> Result<()> {
     super::process::verify_frozen_export(workspace)?;
     let mut archive = tar::Builder::new(output);
@@ -108,18 +131,21 @@ fn export_dir<W: Write>(
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<Vec<_>>>()?;
     names.sort();
-    for name in names {
+    for name in &names {
         if prefix.as_os_str().is_empty() && name.to_str().is_some_and(reserved) {
             continue;
         }
-        let full = prefix.join(&name);
+        let full = prefix.join(name);
         let full = path(&full)?;
+        let metadata = directory.symlink_metadata(name)?;
+        if metadata.is_dir() && rebuildable(&full, name, &names) {
+            continue;
+        }
         *entries += 1;
         ensure!(
             *entries <= MAX_ENTRIES,
             "workspace archive entry limit exceeded"
         );
-        let metadata = directory.symlink_metadata(&name)?;
         let mut header = tar::Header::new_ustar();
         header.set_uid(0);
         header.set_gid(0);
@@ -130,7 +156,7 @@ fn export_dir<W: Write>(
             header.set_size(0);
             archive.append_data(&mut header, &full, std::io::empty())?;
             export_dir(
-                &directory.open_dir_nofollow(&name)?,
+                &directory.open_dir_nofollow(name)?,
                 Path::new(&full),
                 archive,
                 entries,
@@ -138,7 +164,7 @@ fn export_dir<W: Write>(
             )?;
         } else if metadata.file_type().is_symlink() {
             // `read_link_contents`: `read_link` refuses an absolute target outright.
-            let target = directory.read_link_contents(&name)?;
+            let target = directory.read_link_contents(name)?;
             link_target(&full, &target)?;
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
@@ -154,7 +180,7 @@ fn export_dir<W: Write>(
             ensure!(*bytes <= MAX_BYTES, "workspace archive byte limit exceeded");
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
-            let file = directory.open_with(&name, &options)?;
+            let file = directory.open_with(name, &options)?;
             let actual = file.metadata()?;
             ensure!(
                 actual.is_file() && actual.len() == metadata.len(),
