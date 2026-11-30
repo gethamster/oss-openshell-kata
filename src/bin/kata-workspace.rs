@@ -112,11 +112,19 @@ async fn execute(cli: Cli) -> Result<i32> {
         }
         Operation::QuiesceExport => {
             workspace::quiesce(&workspace).await?;
-            workspace::export(&workspace, std::io::stdout().lock())?;
+            workspace::export(
+                &workspace,
+                std::io::stdout().lock(),
+                std::io::stderr().lock(),
+            )?;
             Ok(0)
         }
         Operation::Export => {
-            workspace::export(&workspace, std::io::stdout().lock())?;
+            workspace::export(
+                &workspace,
+                std::io::stdout().lock(),
+                std::io::stderr().lock(),
+            )?;
             Ok(0)
         }
         Operation::Import => {

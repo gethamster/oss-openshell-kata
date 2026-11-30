@@ -29,9 +29,9 @@ fn deterministic_archives_round_trip_files_modes_links_and_ignore_control_state(
     let source_path = source.path().to_path_buf();
     let source = Workspace::open(source.path()).expect("source capability");
     let mut archive = Vec::new();
-    workspace::export(&source, &mut archive).expect("export");
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export");
     let mut repeated = Vec::new();
-    workspace::export(&source, &mut repeated).expect("repeat export");
+    workspace::export(&source, &mut repeated, std::io::sink()).expect("repeat export");
     assert_eq!(archive, repeated);
     let target = tempfile::tempdir().expect("target");
     fs::write(target.path().join("stale"), b"old").expect("stale target");
@@ -39,7 +39,7 @@ fn deterministic_archives_round_trip_files_modes_links_and_ignore_control_state(
     workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
     workspace::import(&target_workspace, Cursor::new(&archive)).expect("idempotent replay");
     let mut actual = Vec::new();
-    workspace::export(&target_workspace, &mut actual).expect("re-export");
+    workspace::export(&target_workspace, &mut actual, std::io::sink()).expect("re-export");
     assert_eq!(archive, actual);
     fs::set_permissions(source_path.join(".git"), fs::Permissions::from_mode(0o755))
         .expect("restore source cleanup permissions");
@@ -92,17 +92,69 @@ fn invalid_archive_leaves_destination_intact_and_removes_staging() {
 }
 
 #[test]
-fn symlink_parent_and_special_file_are_rejected() {
+fn escaping_relative_link_is_rejected() {
     let source = tempfile::tempdir().expect("source");
     let outside = tempfile::tempdir().expect("outside");
     let escape = std::path::Path::new("..").join(outside.path().file_name().expect("name"));
     symlink(&escape, source.path().join("escape")).expect("escaping relative link");
     let workspace = Workspace::open(source.path()).expect("workspace");
-    assert!(workspace::export(&workspace, Vec::new()).is_err());
-    fs::remove_file(source.path().join("escape")).expect("remove link");
+    assert!(workspace::export(&workspace, Vec::new(), std::io::sink()).is_err());
+}
+
+/// Foundry, 1 Dec 2026: a thread's move to Docker was refused three times with
+/// "workspace contains a special file" for a socket or FIFO a coding tool left under
+/// `/sandbox`. Runtime-only files are left out and named in the log; nothing else changes.
+#[test]
+fn sockets_and_fifos_are_skipped_and_logged() {
+    let source = tempfile::tempdir().expect("source");
+    let root = source.path();
+    fs::create_dir_all(root.join(".git/fsmonitor")).expect("git dir");
+    fs::write(root.join("main.rs"), b"fn main() {}").expect("file");
+    fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main").expect("head");
+    symlink("../main.rs", root.join(".git/main")).expect("link");
     let _socket =
-        std::os::unix::net::UnixListener::bind(source.path().join("socket")).expect("socket");
-    assert!(workspace::export(&workspace, Vec::new()).is_err());
+        std::os::unix::net::UnixListener::bind(root.join(".git/fsmonitor/ipc")).expect("socket");
+    let status = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe"))
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+    let source = Workspace::open(root).expect("source capability");
+    let mut archive = Vec::new();
+    let mut log = Vec::new();
+    workspace::export(&source, &mut archive, &mut log).expect("export");
+    let log = String::from_utf8(log).expect("log");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "kata-workspace: skipped socket /sandbox/.git/fsmonitor/ipc: it exists only at runtime and cannot move",
+            "kata-workspace: skipped fifo /sandbox/pipe: it exists only at runtime and cannot move",
+        ]
+    );
+    let target = tempfile::tempdir().expect("target");
+    let target_workspace = Workspace::open(target.path()).expect("target capability");
+    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    let moved = target.path();
+    assert!(!moved.join("pipe").exists());
+    assert!(!moved.join(".git/fsmonitor/ipc").exists());
+    assert!(moved.join(".git/fsmonitor").is_dir());
+    assert_eq!(
+        fs::read(moved.join("main.rs")).expect("file"),
+        b"fn main() {}"
+    );
+    assert_eq!(
+        fs::read(moved.join(".git/HEAD")).expect("head"),
+        b"ref: refs/heads/main"
+    );
+    assert_eq!(
+        fs::read_link(moved.join(".git/main")).expect("link"),
+        std::path::Path::new("../main.rs")
+    );
+    let mut again = Vec::new();
+    let mut quiet = Vec::new();
+    workspace::export(&target_workspace, &mut again, &mut quiet).expect("re-export");
+    assert_eq!(archive, again);
+    assert!(quiet.is_empty());
 }
 
 /// Foundry, 27 Nov 2026: the Docker promotion preflight failed with "a path led outside
@@ -129,7 +181,8 @@ fn absolute_links_to_image_paths_move_as_link_text() {
     }
     let source = Workspace::open(source.path()).expect("source capability");
     let mut archive = Vec::new();
-    workspace::export(&source, &mut archive).expect("export carries absolute links");
+    workspace::export(&source, &mut archive, std::io::sink())
+        .expect("export carries absolute links");
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
     workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
@@ -140,7 +193,7 @@ fn absolute_links_to_image_paths_move_as_link_text() {
         );
     }
     let mut again = Vec::new();
-    workspace::export(&target_workspace, &mut again).expect("re-export");
+    workspace::export(&target_workspace, &mut again, std::io::sink()).expect("re-export");
     assert_eq!(archive, again);
 }
 
@@ -155,7 +208,7 @@ fn absolute_links_are_never_followed() {
     symlink(outside.path().join("secret"), source.path().join("secret")).expect("file link");
     let source = Workspace::open(source.path()).expect("source capability");
     let mut archive = Vec::new();
-    workspace::export(&source, &mut archive).expect("export");
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export");
     assert!(!archive.windows(12).any(|window| window == b"outside data"));
 
     let mut bytes = Vec::new();
@@ -205,7 +258,7 @@ fn long_paths_and_link_targets_move_intact() {
     symlink(&target, source.path().join("long-link")).expect("long link");
     let source = Workspace::open(source.path()).expect("source capability");
     let mut archive = Vec::new();
-    workspace::export(&source, &mut archive).expect("export long paths");
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export long paths");
     let destination = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(destination.path()).expect("target capability");
     workspace::import(&target_workspace, Cursor::new(&archive)).expect("import long paths");
@@ -218,7 +271,7 @@ fn long_paths_and_link_targets_move_intact() {
         std::path::Path::new(&target)
     );
     let mut again = Vec::new();
-    workspace::export(&target_workspace, &mut again).expect("re-export");
+    workspace::export(&target_workspace, &mut again, std::io::sink()).expect("re-export");
     assert_eq!(archive, again);
 }
 
@@ -248,7 +301,7 @@ fn rebuildable_build_output_is_left_out_of_the_move() {
     symlink("../app", root.join("linked/target")).expect("target link");
     let source = Workspace::open(root).expect("source capability");
     let mut archive = Vec::new();
-    workspace::export(&source, &mut archive).expect("export");
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export");
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
     workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
