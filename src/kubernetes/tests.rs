@@ -11,8 +11,8 @@ fn state() -> model::State {
     let name = policy::resource_id("id").expect("id");
     model::State {
         sandbox_id: "id".into(),
-        workspace: "1h31c".into(),
-        namespace: "sandbox-1h31c".into(),
+        workspace: "example-tenant".into(),
+        namespace: "sandbox-example-tenant".into(),
         name,
         image: image(),
         host: "".into(),
@@ -78,8 +78,8 @@ fn observations(state: &model::State) -> proof::Observations {
 #[test]
 fn workspace_names_cannot_escape_tenant_mapping() {
     assert_eq!(
-        policy::namespace("1h31c").expect("workspace"),
-        "sandbox-1h31c"
+        policy::namespace("example-tenant").expect("workspace"),
+        "sandbox-example-tenant"
     );
     assert!(policy::namespace(&"a".repeat(63)).expect("long").len() <= 63);
     for name in [
@@ -169,7 +169,11 @@ fn additive_egress_and_unbounded_ingress_are_rejected() {
 }
 #[test]
 fn ssh_ingress_is_limited_to_exact_trusted_principal_and_ports() {
-    let policy = manifest::network_policy("id", "sandbox-1h31c", policy::DEFAULT_CONTROL_NAMESPACE);
+    let policy = manifest::network_policy(
+        "id",
+        "sandbox-example-tenant",
+        policy::DEFAULT_CONTROL_NAMESPACE,
+    );
     policy::validate_policies(
         std::slice::from_ref(&policy),
         &manifest::labels("id"),
@@ -217,7 +221,7 @@ fn ingress_only_policy_is_not_egress_isolation() {
 #[test]
 fn pod_has_private_storage_no_token_fixed_vm_and_no_python_probe() {
     let default = crate::resource_shape::ResourceShape::default();
-    let pod = manifest::pod("id", "sandbox-1h31c", &image(), &default, false);
+    let pod = manifest::pod("id", "sandbox-example-tenant", &image(), &default, false);
     assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
     assert_eq!(pod["spec"]["runtimeClassName"], manifest::RUNTIME);
     assert_eq!(
@@ -241,7 +245,7 @@ fn pod_has_private_storage_no_token_fixed_vm_and_no_python_probe() {
 fn default_shape_manifests_are_unchanged() {
     let default = crate::resource_shape::ResourceShape::default();
     let resources = json!({"cpu":"2","memory":"4Gi","ephemeral-storage":"1Gi"});
-    let pod = manifest::pod("id", "sandbox-1h31c", &image(), &default, false);
+    let pod = manifest::pod("id", "sandbox-example-tenant", &image(), &default, false);
     for container in ["containers", "initContainers"] {
         assert_eq!(
             pod["spec"][container][0]["resources"],
@@ -249,7 +253,7 @@ fn default_shape_manifests_are_unchanged() {
         );
     }
     assert_eq!(
-        manifest::pvc("id", "sandbox-1h31c", "standard-rwo", &default)["spec"]["resources"],
+        manifest::pvc("id", "sandbox-example-tenant", "standard-rwo", &default)["spec"]["resources"],
         json!({"requests":{"storage":"19Gi"}})
     );
     // Default retained state serializes without the new field, as before.
@@ -386,8 +390,8 @@ fn resources_require_exact_owner_and_namespace_tenant() {
         )
         .is_err()
     );
-    let namespace = json!({"metadata":{"labels":{"platform.tryhamster.dev/tenant":"1h31c","platform.tryhamster.dev/role":"sandbox"}}});
-    policy::check_namespace(&namespace, "1h31c").expect("namespace");
+    let namespace = json!({"metadata":{"labels":{"platform.tryhamster.dev/tenant":"example-tenant","platform.tryhamster.dev/role":"sandbox"}}});
+    policy::check_namespace(&namespace, "example-tenant").expect("namespace");
     assert!(policy::check_namespace(&namespace, "other").is_err());
     // Instance names do not authorize access: every namespace must be enrolled
     // for this exact tenant and carry the sandbox role.
@@ -502,7 +506,7 @@ async fn prelaunch_rejects_additive_egress_before_any_pod_creation() {
     let source = format!(
         r#"#!/bin/sh
 case "$*" in
-  *"get namespace sandbox-1h31c "*) printf '%s' '{{"metadata":{{"labels":{{"platform.tryhamster.dev/tenant":"1h31c","platform.tryhamster.dev/role":"sandbox"}}}}}}' ;;
+  *"get namespace sandbox-example-tenant "*) printf '%s' '{{"metadata":{{"labels":{{"platform.tryhamster.dev/tenant":"example-tenant","platform.tryhamster.dev/role":"sandbox"}}}}}}' ;;
   *"get networkpolicies "*) printf '%s' '{{"items":[{{"spec":{{"podSelector":{{}},"policyTypes":["Egress"],"egress":[{{}}]}}}}]}}' ;;
   *"apply "*) cat >> '{}' ;;
   *) exit 0 ;;
@@ -527,7 +531,7 @@ esac
         &folder,
         &lifecycle::Launch {
             sandbox: "id",
-            workspace: "1h31c",
+            workspace: "example-tenant",
             image: &image,
             nonce: &nonce,
             storage_class: "standard-rwo",
@@ -626,7 +630,7 @@ esac
         for (name, value) in [
             (
                 "namespace",
-                json!({"metadata":{"labels":{"platform.tryhamster.dev/tenant":"1h31c","platform.tryhamster.dev/role":"sandbox"}}}),
+                json!({"metadata":{"labels":{"platform.tryhamster.dev/tenant":"example-tenant","platform.tryhamster.dev/role":"sandbox"}}}),
             ),
             ("policies", json!({"items":observed.policies})),
             ("runtime", observed.runtime),
@@ -669,7 +673,7 @@ esac
             &folder,
             &lifecycle::Launch {
                 sandbox: "id",
-                workspace: "1h31c",
+                workspace: "example-tenant",
                 image: &image,
                 nonce,
                 storage_class: "standard-rwo",
@@ -887,7 +891,7 @@ async fn expired_or_legacy_stopped_lease_cannot_restart_and_cleanup_remains_allo
             &folder,
             &lifecycle::Launch {
                 sandbox: "id",
-                workspace: "1h31c",
+                workspace: "example-tenant",
                 image: &image,
                 nonce: &nonce,
                 storage_class: "standard-rwo",

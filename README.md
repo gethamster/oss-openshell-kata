@@ -1,5 +1,8 @@
 # OpenShell Kata adapter
 
+> [!NOTE]
+> **This is Hamster's microVM compute driver for [OpenShell](https://github.com/ai-openshell/openshell)**, the sandbox runtime for AI agents created by NVIDIA (upstream has moved from `NVIDIA/OpenShell` to `ai-openshell/openshell`). It is not a copy of OpenShell: it plugs into an unmodified OpenShell gateway as an external compute driver and runs each sandbox as its own microVM, so agents can use Docker without access to the host. Hamster OSS uses it for delivery sandboxes that need Docker. Only OpenShell protocol files are copied or adapted from upstream. See [NOTICE](NOTICE) for credits and [SECURITY.md](SECURITY.md) to report a problem.
+
 A Rust external compute driver for Docker-capable Kata VMs, using the unmodified
 OpenShell 0.1.6 gateway and CLI. The adapter, lifecycle helper, network broker,
 file-transfer validation, and local development tools are Rust. Docker,

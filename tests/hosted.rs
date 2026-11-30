@@ -11,7 +11,7 @@ fn default_shape() -> ResourceShape {
 fn request() -> c::DriverSandbox {
     c::DriverSandbox {
         id: "6d62883f-fcb5-4b5e-a250-aaea50eeaf41".into(),
-        workspace: "1h31c".into(),
+        workspace: "example-tenant".into(),
         spec: Some(c::DriverSandboxSpec {
             policy: Some(s::SandboxPolicy {
                 version: 1,
@@ -71,8 +71,8 @@ fn proof_is_bound_to_workspace_image_and_runtime_generation() {
         .expect("valid hosted fixture")
         .image
         .clone();
-    let value = serde_json::json!({"version":1,"sandbox_id":input.id,"workspace":"1h31c",
-        "namespace":"sandbox-1h31c","runtime_identity":"5da94e07-4af3-4ee9-b74e-f233091a404f",
+    let value = serde_json::json!({"version":1,"sandbox_id":input.id,"workspace":"example-tenant",
+        "namespace":"sandbox-example-tenant","runtime_identity":"5da94e07-4af3-4ee9-b74e-f233091a404f",
         "runtime_class":"kata-qemu-runtime-rs","image":image,"network":"deny-all-egress",
         "cpu":"2","memory":"4Gi","policy_sha256":"a".repeat(64),"expires_at_unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs()+3600,"deadline_enforcement":"kubelet-active-deadline"});
     let proof: hosted::RuntimeProof =
@@ -285,8 +285,8 @@ fn proof_binds_the_admitted_resource_shape() {
         .image
         .clone();
     let identity = "5da94e07-4af3-4ee9-b74e-f233091a404f";
-    let value = serde_json::json!({"version":1,"sandbox_id":input.id,"workspace":"1h31c",
-        "namespace":"sandbox-1h31c","runtime_identity":identity,
+    let value = serde_json::json!({"version":1,"sandbox_id":input.id,"workspace":"example-tenant",
+        "namespace":"sandbox-example-tenant","runtime_identity":identity,
         "runtime_class":"kata-qemu-runtime-rs","image":image,"network":"deny-all-egress",
         "cpu":"4","memory":"8Gi","resource_shape":build,"policy_sha256":"a".repeat(64),"expires_at_unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs()+3600,"deadline_enforcement":"kubelet-active-deadline"});
     let proof: hosted::RuntimeProof = serde_json::from_value(value.clone()).expect("proof");
