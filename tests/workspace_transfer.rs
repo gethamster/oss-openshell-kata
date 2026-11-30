@@ -221,3 +221,54 @@ fn long_paths_and_link_targets_move_intact() {
     workspace::export(&target_workspace, &mut again).expect("re-export");
     assert_eq!(archive, again);
 }
+
+#[test]
+fn rebuildable_build_output_is_left_out_of_the_move() {
+    let source = tempfile::tempdir().expect("source");
+    let root = source.path();
+    for dir in [
+        ".cache/pip",
+        ".cargo/registry/index",
+        ".cargo/bin",
+        ".npm/_cacache",
+        "app/target/debug",
+        "app/node_modules/left-pad",
+        "web/node_modules/kept",
+        "notes/target",
+    ] {
+        fs::create_dir_all(root.join(dir)).expect("dir");
+    }
+    fs::write(root.join("app/Cargo.toml"), b"[package]").expect("cargo manifest");
+    fs::write(root.join("app/package.json"), b"{}").expect("npm manifest");
+    fs::write(root.join("app/target/debug/big"), b"bin").expect("build output");
+    fs::write(root.join(".cargo/bin/tool"), b"bin").expect("installed tool");
+    fs::write(root.join("notes/target/plan"), b"keep").expect("plain target");
+    fs::create_dir(root.join("linked")).expect("linked parent");
+    fs::write(root.join("linked/Cargo.toml"), b"[package]").expect("linked manifest");
+    symlink("../app", root.join("linked/target")).expect("target link");
+    let source = Workspace::open(root).expect("source capability");
+    let mut archive = Vec::new();
+    workspace::export(&source, &mut archive).expect("export");
+    let target = tempfile::tempdir().expect("target");
+    let target_workspace = Workspace::open(target.path()).expect("target capability");
+    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    let moved = target.path();
+    for gone in [
+        ".cache",
+        ".cargo/registry",
+        ".npm/_cacache",
+        "app/target",
+        "app/node_modules",
+    ] {
+        assert!(!moved.join(gone).exists(), "{gone} should be left out");
+    }
+    assert!(moved.join(".npm").is_dir());
+    assert!(moved.join(".cargo/bin/tool").is_file());
+    assert!(moved.join("app/Cargo.toml").is_file());
+    assert!(moved.join("web/node_modules/kept").is_dir());
+    assert!(moved.join("notes/target/plan").is_file());
+    assert_eq!(
+        fs::read_link(moved.join("linked/target")).expect("link"),
+        std::path::Path::new("../app")
+    );
+}
