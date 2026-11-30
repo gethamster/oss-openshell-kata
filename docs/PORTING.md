@@ -89,7 +89,7 @@ required to exercise real gateway session and lifecycle branches.
 
 Local control and qualification use the `kata-dev` Rust binary, the pinned
 OpenShell binaries, and system tools. The current commands are documented in
-[the README](../README.md#local-development). Existing `.local` credentials
+[the README](../README.md#quickstart-local-development). Existing `.local` credentials
 remain in place.
 
 The service command requires an explicit VM policy and does not enable the
