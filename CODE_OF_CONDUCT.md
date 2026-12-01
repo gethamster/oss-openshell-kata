@@ -58,10 +58,9 @@ representative at an online or offline event.
 
 ## Enforcement
 
-<!-- TODO(Max): confirm the conduct contact address before the repository goes public. -->
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement at
-**support@tryhamster.com**.
+**max@tryhamster.com**.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

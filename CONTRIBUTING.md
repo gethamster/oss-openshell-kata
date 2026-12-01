@@ -59,16 +59,15 @@ agents follow; some of it describes the maintainers' workflow and does not apply
 to outside contributors. You are responsible for every line you submit, and you
 must be able to explain it.
 
-## Contribution sign-off
+## Contributor License Agreement
 
-<!-- TODO(Max): decide between the Developer Certificate of Origin (DCO) and a Contributor Licence Agreement (CLA), then replace this section. -->
-**DCO or CLA: to be decided.** We will ask contributors either to sign off each
-commit under the [Developer Certificate of Origin](https://developercertificate.org)
-(`git commit -s`) or to sign a contributor licence agreement once. This section
-will say which before we accept outside contributions.
-
-By contributing, you agree that your contribution is licensed under the
-[Apache License 2.0](LICENSE).
+Before we can merge your first pull request, you sign our
+[Contributor License Agreement](CLA.md) (CLA) once. CLA Assistant asks you on
+that pull request and records your signature; it then covers all your later
+contributions to Hamster's repositories. The agreement is based on the Apache
+Individual Contributor License Agreement. You keep the copyright in your work,
+and you grant Hamster a licence to use it, including the right to relicense
+it. To sign on behalf of a company, contact max@tryhamster.com.
 
 ## Reporting bugs and security problems
 
