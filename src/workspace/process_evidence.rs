@@ -87,6 +87,20 @@ pub(super) fn consume_acknowledged(workspace: &Workspace, id: &str, record: &Rec
     super::super::files::sync_directory(&directory)
 }
 
+/// Remove a request that its controller exited without answering, once no
+/// process of the command remains, with any acknowledgement it left for
+/// exactly `record`. Evidence naming another controller stays. Runs under the
+/// records lock.
+pub(super) fn consume_unanswered(workspace: &Workspace, id: &str, record: &Record) -> Result<()> {
+    let directory = process_directory(workspace)?;
+    for suffix in ["cancel", "cancel-ack"] {
+        if read_record(workspace, &format!("{id}.{suffix}"))?.as_ref() == Some(record) {
+            remove(&directory, &format!("{id}.{suffix}.json"))?;
+        }
+    }
+    super::super::files::sync_directory(&directory)
+}
+
 /// Remove the pre-launch cancellation marker once a launch has honored it.
 pub(super) fn consume_marker(workspace: &Workspace, id: &str) -> Result<()> {
     let directory = process_directory(workspace)?;
@@ -117,7 +131,7 @@ fn remove(directory: &cap_std::fs::Dir, name: &str) -> Result<()> {
 
 /// Whether any live process still carries this run's command identity, which
 /// every command and descendant inherits unless it rewrites its environment.
-fn run_has_live_process(id: &str) -> Result<bool> {
+pub(super) fn run_has_live_process(id: &str) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let needle = format!("OPENSHELL_WORKSPACE_COMMAND_ID={id}");
     let own = rustix::process::getpid().as_raw_nonzero().get();

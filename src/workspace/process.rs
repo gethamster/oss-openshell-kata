@@ -169,6 +169,15 @@ pub fn kill(workspace: &Workspace, id: &str) -> Result<()> {
                 !drain_failed(workspace, id)?,
                 "workspace cancellation drain failed"
             );
+            // A controller nested beneath another helper command is that
+            // command's descendant: when the outer command is cancelled or
+            // quiesced, its controller can stop the inner controller before
+            // it acknowledges. Nothing will answer then; the cancellation is
+            // done once no process of this command remains.
+            if controller_gone(pid, &record)? && !evidence::run_has_live_process(id)? {
+                let _lock = lock_records(&process_directory(workspace)?)?;
+                return evidence::consume_unanswered(workspace, id, &record);
+            }
             ensure!(
                 std::time::Instant::now() < deadline,
                 "workspace cancellation was not acknowledged"
@@ -449,6 +458,17 @@ fn identity(pid: rustix::process::Pid) -> Result<Identity> {
         parent: parts[1].parse()?,
         state: parts[0].into(),
     })
+}
+
+/// Whether the controller `record` names has exited: absent, reused, or a
+/// zombie that can no longer act on a request.
+#[cfg(target_os = "linux")]
+fn controller_gone(pid: rustix::process::Pid, record: &Record) -> Result<bool> {
+    match identity(pid) {
+        Ok(observed) => Ok(observed.start != record.start || observed.state == "Z"),
+        Err(error) if is_missing(&error) => Ok(true),
+        Err(error) => Err(error.context("read workspace controller identity")),
+    }
 }
 
 #[cfg(target_os = "linux")]
