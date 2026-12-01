@@ -224,6 +224,125 @@ mod linux {
         );
     }
 
+    fn evidence(root: &Path, id: &str) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(root.join(".system-processes"))
+            .expect("process records")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(id))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Hosted, 27 November 2026: a cancelled copy left an acknowledged cancel
+    /// request, its controller and its caller died, and every restart under the
+    /// fixed command ID failed with "retained cancel.json evidence".
+    #[test]
+    fn restart_after_a_cancelled_controller_died_with_its_evidence() {
+        let root = tempfile::tempdir().expect("workspace");
+        let id = Uuid::new_v4().to_string();
+        let records = root.path().join(".system-processes");
+        let record_path = records.join(format!("{id}.json"));
+        let mut child = spawn(root.path(), &id, &["sleep", "60"]);
+        wait_for(&record_path);
+        let record = fs::read(&record_path).expect("record");
+        let pid = serde_json::from_slice::<serde_json::Value>(&record).expect("JSON")["pid"]
+            .as_u64()
+            .expect("controller PID");
+        child.kill().expect("stop launch parent without cleanup");
+        child.wait().expect("reap launch parent");
+        let controller = rustix::process::Pid::from_raw(i32::try_from(pid).expect("PID range"))
+            .expect("controller PID");
+        rustix::process::kill_process_group(controller, rustix::process::Signal::KILL)
+            .expect("stop owned controller session");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(Instant::now() < deadline, "controller was not reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The request and acknowledgement that controller answered before it died.
+        fs::write(records.join(format!("{id}.cancel.json")), &record).expect("request");
+        fs::write(records.join(format!("{id}.cancel-ack.json")), &record).expect("ack");
+        let output = spawn(root.path(), &id, &["printf", "restarted"])
+            .wait_with_output()
+            .expect("restart same command UUID");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"restarted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("retired cancellation evidence"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(evidence(root.path(), &id), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_cancelled_run_clears_its_own_evidence_and_restarts() {
+        let root = tempfile::tempdir().expect("workspace");
+        let id = Uuid::new_v4().to_string();
+        let record_path = root.path().join(format!(".system-processes/{id}.json"));
+        let child = spawn(root.path(), &id, &["sleep", "60"]);
+        wait_for(&record_path);
+        let cancel = helper(root.path())
+            .args(["kill", &id])
+            .output()
+            .expect("cancel");
+        assert!(
+            cancel.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancel.stderr)
+        );
+        let output = child.wait_with_output().expect("cancelled run");
+        assert_eq!(output.status.code(), Some(137));
+        assert_eq!(evidence(root.path(), &id), Vec::<String>::new());
+        let output = spawn(root.path(), &id, &["printf", "restarted"])
+            .wait_with_output()
+            .expect("restart same command UUID");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"restarted");
+    }
+
+    #[test]
+    fn a_pre_launch_cancellation_cancels_one_launch_not_every_restart() {
+        let root = tempfile::tempdir().expect("workspace");
+        let id = Uuid::new_v4().to_string();
+        assert!(
+            helper(root.path())
+                .args(["kill", &id])
+                .status()
+                .expect("early cancellation")
+                .success()
+        );
+        let first = spawn(root.path(), &id, &["printf", "first"])
+            .wait_with_output()
+            .expect("cancelled launch");
+        assert_eq!(first.status.code(), Some(137));
+        assert!(first.stdout.is_empty());
+        let second = spawn(root.path(), &id, &["printf", "second"])
+            .wait_with_output()
+            .expect("restart");
+        assert!(
+            second.status.success(),
+            "{}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(second.stdout, b"second");
+    }
+
     #[test]
     fn cancellation_rejects_modified_identity_then_kills_the_exact_session() {
         let root = tempfile::tempdir().expect("workspace");
