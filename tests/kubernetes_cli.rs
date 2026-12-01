@@ -37,6 +37,8 @@ fn workspace_origin(namespace: Option<serde_json::Value>) -> std::process::Outpu
     let root = tempfile::tempdir().expect("private fixture");
     let kubectl = root.path().join("kubectl");
     let body = match namespace {
+        // `kubectl get --ignore-not-found` prints nothing for an absent namespace.
+        Some(serde_json::Value::Null) => String::new(),
         Some(value) => format!("printf '%s\\n' '{value}'\n"),
         None => "echo 'Unable to connect to the server: i/o timeout' >&2\nexit 1\n".into(),
     };
@@ -89,4 +91,29 @@ fn a_failed_namespace_read_is_a_failed_lookup_not_a_refusal() {
     let output = workspace_origin(None);
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+fn assert_refusal(output: &std::process::Output, reason: &str) {
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("launcher answer");
+    assert!(answer["origin"].is_null(), "{answer}");
+    assert!(
+        answer["refusal"]
+            .as_str()
+            .is_some_and(|r| r.contains(reason)),
+        "{answer}"
+    );
+}
+
+#[test]
+fn an_absent_workspace_namespace_is_a_completed_refusal() {
+    assert_refusal(&workspace_origin(Some(serde_json::Value::Null)), "absent");
+}
+
+#[test]
+fn a_mislabeled_workspace_namespace_is_a_completed_refusal() {
+    let mut namespace = tenant_namespace(serde_json::json!("team-a.example.com:443"));
+    namespace["metadata"]["labels"]["platform.tryhamster.dev/tenant"] = "tenant-b".into();
+    assert_refusal(&workspace_origin(Some(namespace)), "ownership differs");
 }

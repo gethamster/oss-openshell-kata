@@ -86,16 +86,7 @@ pub async fn run() -> Result<()> {
     }
     ensure!(!arguments.once, "--once is only valid for reap-expired");
     if matches!(arguments.action, Action::WorkspaceOrigin) {
-        let namespace = policy::namespace(&arguments.sandbox)?;
-        let observed = client.required("namespace", Some(&namespace), None).await?;
-        policy::check_namespace(&observed, &arguments.sandbox)?;
-        // A malformed grant is a completed refusal, not a failed lookup: the
-        // adapter keeps today's handling for it instead of blocking recovery.
-        let answer = match crate::network::workspace_origin_of(&observed) {
-            Ok(origin) => serde_json::json!({ "origin": origin }),
-            Err(error) => serde_json::json!({ "origin": null, "refusal": format!("{error:#}") }),
-        };
-        println!("{answer}");
+        println!("{}", workspace_origin(&client, &arguments.sandbox).await?);
         return Ok(());
     }
     if matches!(
@@ -232,6 +223,31 @@ pub async fn run() -> Result<()> {
     };
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
+}
+
+/// Answer a workspace grant lookup. A completed read that cannot be honored
+/// (an invalid workspace name, an absent or mislabeled namespace, a malformed
+/// annotation) is a refusal the adapter retires on; only a read that did not
+/// complete (kubectl failed or timed out) is an error, which the adapter
+/// treats as unavailable and keeps the workspace.
+async fn workspace_origin(client: &client::Client, workspace: &str) -> Result<serde_json::Value> {
+    let refusal = |reason: String| serde_json::json!({ "origin": null, "refusal": reason });
+    let namespace = match policy::namespace(workspace) {
+        Ok(namespace) => namespace,
+        Err(error) => return Ok(refusal(format!("{error:#}"))),
+    };
+    let Some(observed) = client.get("namespace", Some(&namespace), None).await? else {
+        return Ok(refusal(format!(
+            "workspace namespace {namespace} is absent"
+        )));
+    };
+    if let Err(error) = policy::check_namespace(&observed, workspace) {
+        return Ok(refusal(format!("{error:#}")));
+    }
+    Ok(match crate::network::workspace_origin_of(&observed) {
+        Ok(origin) => serde_json::json!({ "origin": origin }),
+        Err(error) => refusal(format!("{error:#}")),
+    })
 }
 
 fn storage_class() -> Result<String> {
