@@ -4,5 +4,8 @@
   "sdk": {
     "source": "python"
   },
-  "source": ".dagger"
+  "source": ".dagger",
+  "releases": {
+    "caches": "freshness-guarded"
+  }
 }

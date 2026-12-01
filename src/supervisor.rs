@@ -127,6 +127,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_gateway_that_went_away_is_reconnected() {
+        let closed = anyhow::Error::from(GatewayLost("gateway closed supervisor session"));
+        assert!(is_gateway_loss(&closed));
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::Unknown,
+            tonic::Code::Cancelled,
+            tonic::Code::Aborted,
+        ] {
+            let error = anyhow::Error::from(tonic::Status::new(code, "transport"))
+                .context("supervisor stream");
+            assert!(is_gateway_loss(&error), "{code:?} is a lost gateway");
+        }
+        for code in [
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::InvalidArgument,
+        ] {
+            let error = anyhow::Error::from(tonic::Status::new(code, "refused"));
+            assert!(!is_gateway_loss(&error), "{code:?} stays fatal");
+        }
+        assert!(!is_gateway_loss(&anyhow::anyhow!(
+            "gateway rejected supervisor session"
+        )));
+        assert!(!is_gateway_loss(&anyhow::anyhow!(
+            "runtime verification failed"
+        )));
+    }
+
+    #[test]
     fn intentional_close_cannot_be_replaced_by_supervisor_error() {
         for current in [
             Phase::Closing,
@@ -268,6 +299,41 @@ pub const NATIVE_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 /// deadlines stop it like a violation.
 pub const REVALIDATION_GRACE: Duration = Duration::from_secs(300);
 
+/// How long a running guest keeps running while its supervisor cannot reach
+/// the gateway (a gateway restart or update). The same bound as a missed proof.
+const GATEWAY_RECONNECT_BUDGET: Duration = REVALIDATION_GRACE;
+const GATEWAY_RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const GATEWAY_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// The gateway ended the supervisor session without rejecting it.
+#[derive(Debug)]
+struct GatewayLost(&'static str);
+impl std::fmt::Display for GatewayLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl std::error::Error for GatewayLost {}
+
+/// Whether a session ended because the gateway went away, not because it
+/// refused this supervisor or the guest failed a check. Authentication and
+/// authorization refusals, rejections and verification failures stay fatal.
+fn is_gateway_loss(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<GatewayLost>()
+            || cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+                matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Unknown
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Aborted
+                )
+            })
+            || cause.is::<tonic::transport::Error>()
+    })
+}
+
 /// Missed deadlines are deferred within the grace; verified failures never are.
 pub fn revalidation_deferrable(error: &anyhow::Error, since_verified: Duration) -> bool {
     crate::guest::is_deadline(error) && since_verified < REVALIDATION_GRACE
@@ -347,6 +413,23 @@ impl Runtime {
             guest_material: RwLock::new(None),
             provider_digest: Mutex::new(None),
         }))
+    }
+    /// Adopt the gateway token from fresh launch credentials for this same
+    /// runtime, so a supervisor reconnecting after a gateway restart does not
+    /// depend on a token that expired while the gateway was away.
+    pub fn renew_launch_token(&self, authentication: &[u8]) -> Result<()> {
+        let auth: Authentication = serde_json::from_slice(authentication)
+            .context("invalid gateway launch authentication")?;
+        anyhow::ensure!(
+            !auth.supervisor.gateway_token.is_empty(),
+            "gateway token required"
+        );
+        let mut credential = self
+            .gateway_token
+            .write()
+            .map_err(|_| anyhow::anyhow!("runtime credential lock unavailable"))?;
+        credential.token = auth.supervisor.gateway_token;
+        Ok(())
     }
     /// Whether attached provider credentials are injected by the host broker.
     fn mediates_providers(&self) -> bool {
@@ -520,13 +603,83 @@ impl Runtime {
         self.start_main().await?;
         self.report_accepted(&mut client, &snapshot).await?;
         let mut last_snapshot = snapshot;
+        let mut verified_at = tokio::time::Instant::now();
+        let mut connection_epoch = 1;
+        // When the gateway stops (a restart or an update), the guest keeps
+        // running and this supervisor reconnects to the next gateway. Only a
+        // gateway that stays unreachable past the bound fails closed.
+        let mut lost_since: Option<tokio::time::Instant> = None;
+        let mut backoff = GATEWAY_RECONNECT_BACKOFF_MIN;
+        loop {
+            let error = match self
+                .session(
+                    &mut client,
+                    connection_epoch,
+                    &ssh_path,
+                    &mut applied,
+                    &mut last_snapshot,
+                    &mut verified_at,
+                    &mut lost_since,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if is_gateway_loss(&error) => error,
+                Err(error) => return Err(error),
+            };
+            // A session the gateway accepted cleared the loss: start over.
+            let since = match lost_since {
+                Some(since) => since,
+                None => {
+                    backoff = GATEWAY_RECONNECT_BACKOFF_MIN;
+                    *lost_since.insert(tokio::time::Instant::now())
+                }
+            };
+            tracing::warn!(sandbox=%self.id, error=%error, "gateway session lost; the guest keeps running while the supervisor reconnects");
+            loop {
+                if since.elapsed() >= GATEWAY_RECONNECT_BUDGET {
+                    return Err(
+                        error.context("gateway stayed unreachable past the reconnect bound")
+                    );
+                }
+                tokio::select! {
+                    () = self.cancel.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(GATEWAY_RECONNECT_BACKOFF_MAX);
+                match self.client().await {
+                    Ok(next) => {
+                        client = next;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(sandbox=%self.id, error=%error, "gateway still unreachable");
+                    }
+                }
+            }
+            connection_epoch += 1;
+        }
+    }
+    /// One supervisor session with the gateway: the hello, heartbeats,
+    /// revalidation and relays, until the session ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn session(
+        self: &Arc<Self>,
+        client: &mut o::open_shell_client::OpenShellClient<Channel>,
+        connection_epoch: u64,
+        ssh_path: &std::path::Path,
+        applied: &mut Option<crate::profile::VmPolicy>,
+        last_snapshot: &mut s::GetSandboxConfigResponse,
+        verified_at: &mut tokio::time::Instant,
+        lost_since: &mut Option<tokio::time::Instant>,
+    ) -> Result<()> {
         let (sender, receiver) = mpsc::channel(32);
         sender
             .send(o::SupervisorMessage {
                 payload: Some(o::supervisor_message::Payload::Hello(o::SupervisorHello {
                     sandbox_id: self.id.to_string(),
                     instance_id: self.instance.clone(),
-                    connection_epoch: 1,
+                    connection_epoch,
                     // The gateway accepts readiness evidence only from a supervisor
                     // that advertises it; mediated sandboxes report each heartbeat.
                     supports_provider_readiness: self.mediates_providers(),
@@ -542,7 +695,7 @@ impl Runtime {
         // after the supervisor handshake is authenticated and before processing
         // SessionAccepted or opening relays, then use the normal periodic cadence.
         if self.is_enforced() {
-            self.refresh_credential(&mut client).await?;
+            self.refresh_credential(&mut *client).await?;
         }
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(5),
@@ -554,32 +707,31 @@ impl Runtime {
         let mut session: Option<String> = None;
         let mut readiness_sequence: u64 = 0;
         let mut refresh = credentials::refresh_timer();
-        let mut verified_at = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 () = self.cancel.cancelled() => return Ok(()),
-                _ = refresh.tick(), if self.is_enforced() => { self.refresh_credential(&mut client).await?; },
+                _ = refresh.tick(), if self.is_enforced() => { self.refresh_credential(&mut *client).await?; },
                 _ = heartbeat.tick(), if session.is_some() => {
                     if self.vm_policy.is_some() || self.config.runtime_profile == RuntimeProfile::Kubernetes {
-                        let last_verified = verified_at;
+                        let last_verified = *verified_at;
                         let revalidation = tokio::time::timeout(REVALIDATION_DEADLINE, async {
                                 let mut request = self.request(s::GetSandboxConfigRequest { name:self.spec.name.clone(), ..Default::default() })?;
                                 request.set_timeout(Duration::from_secs(10));
                                 let effective = client.get_sandbox_config(request).await?.into_inner();
-                                let (effective, providers) = self.paired_snapshots(&mut client, effective).await?;
+                                let (effective, providers) = self.paired_snapshots(&mut *client, effective).await?;
                                 // Policy changes apply at once; unchanged native guests are
                                 // re-proven on a slower cadence to bound host load at fleet scale.
                                 let proven = self.operator_policy.is_none()
-                                    || effective != last_snapshot
+                                    || effective != *last_snapshot
                                     || last_verified.elapsed() >= NATIVE_REVALIDATION_INTERVAL;
                                 if proven {
-                                    self.enforce_snapshot(&effective,&mut applied).await?;
+                                    self.enforce_snapshot(&effective,&mut *applied).await?;
                                 }
                                 self.sync_providers(&providers, applied.as_ref()).await?;
                                 if let Some(session) = session.as_deref() {
                                     readiness_sequence += 1;
                                     if let Err(error) = self
-                                        .report_readiness(&mut client, session, readiness_sequence, &effective, &providers)
+                                        .report_readiness(&mut *client, session, readiness_sequence, &effective, &providers)
                                         .await
                                     {
                                         tracing::warn!(sandbox=%self.id, error=%error, "provider readiness report failed");
@@ -590,9 +742,9 @@ impl Runtime {
                                         let _validated = crate::policy::validate_policy(effective.policy.as_ref().context("effective hosted policy required")?)?;
                                         crate::guest::verify_runtime(&self.config,&self.spec,&self.instance).await?;
                                 }
-                                if effective != last_snapshot {
-                                    self.report_accepted(&mut client,&effective).await?;
-                                    last_snapshot = effective;
+                                if effective != *last_snapshot {
+                                    self.report_accepted(&mut *client,&effective).await?;
+                                    *last_snapshot = effective;
                                 }
                                 Ok::<_,anyhow::Error>(proven)
                             });
@@ -604,7 +756,7 @@ impl Runtime {
                                     Some(o::gateway_message::Payload::RelayOpen(open)) => {
                                         let runtime = self.clone();
                                         let sender = sender.clone();
-                                        let path = ssh_path.clone();
+                                        let path = ssh_path.to_path_buf();
                                         self.tasks.lock().await.push(tokio::spawn(async move {
                                             if let Err(error) = runtime.relay(open, path, sender).await {
                                                 tracing::warn!(sandbox=%runtime.id, error=%error, "relay failed");
@@ -612,12 +764,12 @@ impl Runtime {
                                         }));
                                     }
                                     Some(o::gateway_message::Payload::SessionRejected(_)) => bail!("gateway rejected supervisor session"),
-                                    None => bail!("gateway closed supervisor session"),
+                                    None => return Err(GatewayLost("gateway closed supervisor session").into()),
                                     _ => {}
                                 },
                                 result = &mut revalidation => {
                                 match result.context("runtime revalidation deadline exceeded").and_then(|outcome| outcome) {
-                                    Ok(true) => verified_at = tokio::time::Instant::now(),
+                                    Ok(true) => *verified_at = tokio::time::Instant::now(),
                                     Ok(false) => {}
                                     // Contention is not a violation: defer within a bounded grace.
                                     Err(error) if revalidation_deferrable(&error, verified_at.elapsed()) => {
@@ -636,17 +788,18 @@ impl Runtime {
                     Some(o::gateway_message::Payload::SessionAccepted(accepted)) => {
                         session = Some(accepted.session_id);
                         readiness_sequence = 0;
-                        if self.vm_policy.is_some() { self.enforce_snapshot(&last_snapshot,&mut applied).await?; }
+                        if self.vm_policy.is_some() { self.enforce_snapshot(last_snapshot,&mut *applied).await?; }
                         if self.config.runtime_profile == RuntimeProfile::Kubernetes { crate::guest::verify_runtime(&self.config,&self.spec,&self.instance).await?; }
                         self.phase.send_if_modified(|phase| { if *phase == Phase::Starting { *phase=Phase::Ready;true }else{false} });
-                        tracing::info!(sandbox=%self.id,"supervisor connected");
+                        *lost_since = None;
+                        tracing::info!(sandbox=%self.id, connection_epoch, "supervisor connected");
                     },
                     Some(o::gateway_message::Payload::RelayOpen(open)) => {
-                        let runtime = self.clone(); let sender = sender.clone(); let path = ssh_path.clone();
+                        let runtime = self.clone(); let sender = sender.clone(); let path = ssh_path.to_path_buf();
                         self.tasks.lock().await.push(tokio::spawn(async move { if let Err(error) = runtime.relay(open, path, sender).await { tracing::warn!(sandbox=%runtime.id,error=%error,"relay failed"); } }));
                     }
                     Some(o::gateway_message::Payload::SessionRejected(_)) => bail!("gateway rejected supervisor session"),
-                    None => bail!("gateway closed supervisor session"),
+                    None => return Err(GatewayLost("gateway closed supervisor session").into()),
                     _ => {}
                 }
             }
