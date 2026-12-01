@@ -23,6 +23,9 @@ pub struct State {
     pub reports: Mutex<Vec<o::ReportSandboxConfigurationRequest>>,
     pub headers: Mutex<Vec<String>>,
     pub control: Mutex<Option<mpsc::Sender<Result<o::GatewayMessage, Status>>>>,
+    /// The connection epoch of each supervisor hello, in order.
+    pub hellos: Mutex<Vec<u64>>,
+    pub connected: Notify,
     pub relay_data: Mutex<Vec<u8>>,
     pub retry_configs: AtomicUsize,
     pub refresh_calls: AtomicUsize,
@@ -127,10 +130,15 @@ impl tonic::server::StreamingService<o::SupervisorMessage> for Supervisor {
             *state.control.lock().expect("fixture control") = Some(sender.clone());
             tokio::spawn(async move {
                 if let Ok(Some(message)) = inbound.message().await {
-                    assert!(matches!(
-                        message.payload,
-                        Some(o::supervisor_message::Payload::Hello(_))
-                    ));
+                    let Some(o::supervisor_message::Payload::Hello(hello)) = message.payload else {
+                        panic!("the first supervisor message must be its hello");
+                    };
+                    state
+                        .hellos
+                        .lock()
+                        .expect("fixture hellos")
+                        .push(hello.connection_epoch);
+                    state.connected.notify_waiters();
                     let _ = sender
                         .send(Ok(o::GatewayMessage {
                             payload: Some(o::gateway_message::Payload::SessionAccepted(
@@ -139,6 +147,8 @@ impl tonic::server::StreamingService<o::SupervisorMessage> for Supervisor {
                         }))
                         .await;
                 }
+                // Only `State::control` keeps the session open from here on.
+                drop(sender);
                 while inbound.message().await.ok().flatten().is_some() {}
             });
             Ok(Response::new(ReceiverStream::new(receiver)))

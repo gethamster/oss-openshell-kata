@@ -153,6 +153,13 @@ impl Driver {
                 && request.generation_id == retained.generation
                 && *old.phase.borrow() == Phase::Ready
             {
+                // A restarted gateway starts every running sandbox again with
+                // fresh credentials. The guest and its supervisor keep running;
+                // only the token it reconnects with changes.
+                if !request.launch_authentication.is_empty() {
+                    old.renew_launch_token(&request.launch_authentication)
+                        .map_err(internal)?;
+                }
                 return Ok(Response::new(c::StartSandboxResponse {
                     runtime_identity: old.instance.clone(),
                 }));
