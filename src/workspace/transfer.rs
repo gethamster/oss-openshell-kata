@@ -67,6 +67,18 @@ fn reserved(name: &str) -> bool {
     name == ".system-processes" || name == ".system-quiesced" || name.starts_with(".system-import-")
 }
 
+/// The file system's own recovery directory at the root of a volume. A fresh ext4
+/// volume has one owned by root (Foundry, 1 Dec 2026: `drwxrws--- root:10001` on every
+/// new hosted workspace volume), which the helper, running as the workspace user with no
+/// capabilities, may not change. It is not workspace data: export leaves it out, import
+/// leaves the target's in place and ignores one an archive carries.
+const LOST_AND_FOUND: &str = "lost+found";
+
+/// Whether a top-level name belongs to the volume or the helper, not the workspace.
+fn kept_in_place(name: &OsStr) -> bool {
+    name == LOST_AND_FOUND || name.to_str().is_some_and(reserved)
+}
+
 fn path(value: &Path) -> Result<String> {
     let value = value
         .to_str()
@@ -176,12 +188,14 @@ fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W
         .collect::<std::io::Result<Vec<_>>>()?;
     names.sort();
     for name in &names {
-        if prefix.as_os_str().is_empty() && name.to_str().is_some_and(reserved) {
+        if prefix.as_os_str().is_empty() && kept_in_place(name) {
             continue;
         }
         let full = prefix.join(name);
         let full = path(&full)?;
-        let metadata = directory.symlink_metadata(name)?;
+        let metadata = directory
+            .symlink_metadata(name)
+            .with_context(|| format!("inspect /sandbox/{full}"))?;
         if metadata.is_dir() && rebuildable(&full, name, &names) {
             continue;
         }
@@ -215,10 +229,15 @@ fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W
             state
                 .archive
                 .append_data(&mut header, &full, std::io::empty())?;
-            export_dir(&directory.open_dir_nofollow(name)?, Path::new(&full), state)?;
+            let child = directory
+                .open_dir_nofollow(name)
+                .with_context(|| format!("open /sandbox/{full}"))?;
+            export_dir(&child, Path::new(&full), state)?;
         } else if metadata.file_type().is_symlink() {
             // `read_link_contents`: `read_link` refuses an absolute target outright.
-            let target = directory.read_link_contents(name)?;
+            let target = directory
+                .read_link_contents(name)
+                .with_context(|| format!("read link /sandbox/{full}"))?;
             link_target(&full, &target)?;
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
@@ -241,7 +260,9 @@ fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W
             );
             let mut options = OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
-            let file = directory.open_with(name, &options)?;
+            let file = directory
+                .open_with(name, &options)
+                .with_context(|| format!("open /sandbox/{full}"))?;
             let actual = file.metadata()?;
             ensure!(
                 actual.is_file() && actual.len() == metadata.len(),
@@ -256,8 +277,11 @@ fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W
 }
 
 /// Validate an entire archive in a private staging tree before replacing data.
-/// Replaying the same archive is idempotent; helper process state is preserved.
-pub fn import(workspace: &Workspace, input: impl Read) -> Result<()> {
+/// Replaying the same archive is idempotent; helper process state and the volume's
+/// `lost+found` are preserved. A top-level entry the helper does not own and cannot
+/// remove stays in place and is named in `log`; one the archive also carries fails the
+/// import, since it cannot be replaced.
+pub fn import(workspace: &Workspace, input: impl Read, mut log: impl Write) -> Result<()> {
     let name = format!(".system-import-{}", uuid::Uuid::new_v4());
     super::files::create_private_directory(&workspace.directory, &name)?;
     let staging = Workspace {
@@ -271,35 +295,74 @@ pub fn import(workspace: &Workspace, input: impl Read) -> Result<()> {
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<std::io::Result<Vec<_>>>()?;
         for existing in names {
-            if existing.to_str().is_some_and(reserved) {
+            if kept_in_place(&existing) {
                 continue;
             }
-            remove_tree(&workspace.directory, &existing)?;
+            replace_existing(&workspace.directory, &existing, &mut log)?;
         }
         for entry in staging.directory.entries()? {
-            let entry = entry?;
+            let name = entry?.file_name();
             staging
                 .directory
-                .rename(entry.file_name(), &workspace.directory, entry.file_name())?;
+                .rename(&name, &workspace.directory, &name)
+                .with_context(|| format!("move in /sandbox/{}", name.to_string_lossy()))?;
         }
         restore_directory_modes(workspace, directories)?;
         super::files::sync_directory(&workspace.directory)
     });
-    remove_tree(&workspace.directory, Path::new(&name).as_os_str())?;
+    remove_tree(&workspace.directory, OsStr::new(&name), Path::new(&name))?;
     result
 }
 
-fn remove_tree(parent: &Dir, name: &std::ffi::OsStr) -> Result<()> {
-    if parent.symlink_metadata(name)?.is_dir() {
-        let directory = parent.open_dir_nofollow(name)?;
-        let mode = directory.dir_metadata()?.permissions().mode();
-        directory.set_permissions(".", Permissions::from_mode(mode | 0o700))?;
-        for entry in directory.entries()? {
-            remove_tree(&directory, &entry?.file_name())?;
+/// Remove one top-level entry of the target before the staged archive moves in. An
+/// entry another user owns (a root-owned directory on a fresh volume) is left in place
+/// with a warning when it cannot be removed; any other failure fails the import.
+fn replace_existing(parent: &Dir, name: &OsStr, log: &mut impl Write) -> Result<()> {
+    use cap_std::fs::MetadataExt;
+    let display = Path::new(name);
+    let owner = parent
+        .symlink_metadata(name)
+        .with_context(|| format!("inspect /sandbox/{}", display.display()))?
+        .uid();
+    let helper = rustix::process::geteuid();
+    match remove_tree(parent, name, display) {
+        Ok(()) => Ok(()),
+        Err(error) if !helper.is_root() && owner != helper.as_raw() => {
+            writeln!(
+                log,
+                "kata-workspace: left /sandbox/{} in place: it belongs to uid {owner}, not this helper, and cannot be removed: {error:#}",
+                display.display()
+            )?;
+            Ok(())
         }
-        parent.remove_dir(name)?;
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove a tree without following links. A directory the helper owns is first made
+/// traversable (the archive may have restored a read-only mode); a directory another
+/// user owns is never chmodded, since the workspace user may not change it. `display`
+/// is the path under `/sandbox` each failure names.
+fn remove_tree(parent: &Dir, name: &OsStr, display: &Path) -> Result<()> {
+    use cap_std::fs::MetadataExt;
+    let named = || format!("remove /sandbox/{}", display.display());
+    let metadata = parent.symlink_metadata(name).with_context(named)?;
+    if metadata.is_dir() {
+        let directory = parent.open_dir_nofollow(name).with_context(named)?;
+        let helper = rustix::process::geteuid();
+        if helper.is_root() || metadata.uid() == helper.as_raw() {
+            let mode = metadata.permissions().mode();
+            directory
+                .set_permissions(".", Permissions::from_mode(mode | 0o700))
+                .with_context(|| format!("make /sandbox/{} writable", display.display()))?;
+        }
+        for entry in directory.entries().with_context(named)? {
+            let child = entry.with_context(named)?.file_name();
+            remove_tree(&directory, &child, &display.join(&child))?;
+        }
+        parent.remove_dir(name).with_context(named)?;
     } else {
-        parent.remove_file(name)?;
+        parent.remove_file(name).with_context(named)?;
     }
     Ok(())
 }
@@ -331,10 +394,18 @@ fn import_staged(workspace: &Workspace, input: impl Read) -> Result<Vec<(String,
             .checked_add(size)
             .context("workspace archive size overflow")?;
         ensure!(bytes <= MAX_BYTES, "workspace archive byte limit exceeded");
-        let (parent, leaf) = workspace.parent(&format!("/sandbox/{name}"), true)?;
+        // An archive from an older export may carry its source volume's lost+found;
+        // the target keeps its own (see `LOST_AND_FOUND`).
+        if name.split('/').next() == Some(LOST_AND_FOUND) {
+            continue;
+        }
+        let entry_error = || format!("write /sandbox/{name}");
+        let (parent, leaf) = workspace
+            .parent(&format!("/sandbox/{name}"), true)
+            .with_context(entry_error)?;
         if kind.is_dir() {
             ensure!(size == 0, "invalid directory entry");
-            super::files::create_private_directory(&parent, &leaf)?;
+            super::files::create_private_directory(&parent, &leaf).with_context(entry_error)?;
             directories.push((name, mode));
         } else if kind.is_file() {
             let mut options = OpenOptions::new();
@@ -342,7 +413,9 @@ fn import_staged(workspace: &Workspace, input: impl Read) -> Result<Vec<(String,
                 .write(true)
                 .create_new(true)
                 .follow(FollowSymlinks::No);
-            let mut file = parent.open_with(&leaf, &options)?;
+            let mut file = parent
+                .open_with(&leaf, &options)
+                .with_context(entry_error)?;
             ensure!(
                 std::io::copy(&mut entry, &mut file)? == size,
                 "truncated workspace file"
@@ -357,7 +430,9 @@ fn import_staged(workspace: &Workspace, input: impl Read) -> Result<Vec<(String,
             link_target(&name, &target)?;
             // Creates the link without resolving its target (`symlink` refuses an
             // absolute one); the leaf is created in a no-follow parent.
-            parent.symlink_contents(&target, &leaf)?;
+            parent
+                .symlink_contents(&target, &leaf)
+                .with_context(entry_error)?;
         } else {
             anyhow::bail!("unsupported workspace archive entry");
         }
@@ -387,10 +462,15 @@ fn restore_directory_modes(
 ) -> Result<()> {
     directories.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     for (name, mode) in directories {
-        let (parent, leaf) = workspace.parent(&format!("/sandbox/{name}"), false)?;
+        let restore = || format!("restore the mode of /sandbox/{name}");
+        let (parent, leaf) = workspace
+            .parent(&format!("/sandbox/{name}"), false)
+            .with_context(restore)?;
         parent
-            .open_dir_nofollow(leaf)?
-            .set_permissions(".", Permissions::from_mode(mode))?;
+            .open_dir_nofollow(leaf)
+            .with_context(restore)?
+            .set_permissions(".", Permissions::from_mode(mode))
+            .with_context(restore)?;
     }
     Ok(())
 }

@@ -133,7 +133,11 @@ async fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Operation::Import => {
-            workspace::import(&workspace, std::io::stdin().lock())?;
+            workspace::import(
+                &workspace,
+                std::io::stdin().lock(),
+                std::io::stderr().lock(),
+            )?;
             Ok(0)
         }
         Operation::Hold { id } => {
