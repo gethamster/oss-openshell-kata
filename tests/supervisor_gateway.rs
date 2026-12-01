@@ -367,8 +367,46 @@ async fn bootstrap_refresh_capture_relay_and_gateway_outage() -> anyhow::Result<
             .any(|value| value == "Bearer refreshed-credential"),
         "startup relay must use the replacement credential"
     );
+    // A gateway restart drops the session; the guest keeps running and the
+    // same supervisor reconnects with the next connection epoch.
+    let reconnected = fixture.state.connected.notified();
     control
         .send(Err(tonic::Status::unavailable("fixture gateway outage")))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), reconnected).await?;
+    assert_eq!(*fixture.runtime.phase.borrow(), Phase::Ready);
+    assert!(!fixture.runtime.cancel.is_cancelled());
+    // A gateway that closes the session cleanly is reconnected the same way.
+    let control = fixture
+        .state
+        .control
+        .lock()
+        .expect("fixture control")
+        .take()
+        .expect("reconnected supervisor");
+    let reconnected = fixture.state.connected.notified();
+    drop(control);
+    tokio::time::timeout(Duration::from_secs(5), reconnected).await?;
+    assert_eq!(*fixture.runtime.phase.borrow(), Phase::Ready);
+    assert_eq!(
+        *fixture.state.hellos.lock().expect("fixture hellos"),
+        [1, 2, 3]
+    );
+    // A gateway that rejects the session still fails closed.
+    let control = fixture
+        .state
+        .control
+        .lock()
+        .expect("fixture control")
+        .as_ref()
+        .expect("connected supervisor")
+        .clone();
+    control
+        .send(Ok(o::GatewayMessage {
+            payload: Some(o::gateway_message::Payload::SessionRejected(
+                o::SessionRejected::default(),
+            )),
+        }))
         .await?;
     fixture.phase(Phase::Failed).await?;
     tokio::time::timeout(Duration::from_secs(2), fixture.runtime.cancel.cancelled()).await?;
