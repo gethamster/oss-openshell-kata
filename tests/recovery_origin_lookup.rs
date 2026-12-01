@@ -156,3 +156,57 @@ async fn an_available_grant_recovers_without_deleting() -> anyhow::Result<()> {
     assert_eq!(records, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_lookup_that_runs_past_its_deadline_fails_recovery_and_keeps_storage()
+-> anyhow::Result<()> {
+    let (result, calls, records) = recover_with("exec /bin/sleep 60").await?;
+    let error = result.expect_err("a timed-out lookup is not a refusal");
+    assert!(
+        format!("{error:#}").contains("record and storage are kept"),
+        "{error:#}"
+    );
+    assert!(
+        !calls.lines().any(|call| call.starts_with("delete")),
+        "a timed-out lookup must never delete the workspace: {calls}"
+    );
+    assert_eq!(records, 1);
+    Ok(())
+}
+
+/// Through the real launcher: an absent workspace namespace is a completed
+/// refusal, so recovery retires that record and the adapter keeps serving
+/// instead of failing on every start.
+#[tokio::test]
+async fn an_absent_namespace_retires_the_record_and_does_not_block_recovery() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let kubectl = bin.join("kubectl");
+    // Every read finds nothing (`--ignore-not-found`); every write fails.
+    fs::write(
+        &kubectl,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = get ] && exit 0; done\nexit 1\n",
+    )?;
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700))?;
+    let state = root.path().join("state");
+    fs::create_dir(&state)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let lifecycle = root.path().join("lifecycle");
+    fs::write(
+        &lifecycle,
+        format!(
+            "#!/bin/sh\nPATH='{}' OPENSHELL_KATA_STATE_DIR='{}' exec '{}' \"$@\"\n",
+            bin.display(),
+            state.canonicalize()?.display(),
+            env!("CARGO_BIN_EXE_kata-kubernetes")
+        ),
+    )?;
+    fs::set_permissions(&lifecycle, fs::Permissions::from_mode(0o700))?;
+    let config = hosted_config(root.path(), &lifecycle)?;
+    let registry = config.recovery_dir.clone().expect("registry");
+    Store::new(registry).save(&retained())?;
+    Driver::new(Arc::new(config))?.recover().await?;
+    Ok(())
+}
