@@ -315,13 +315,18 @@ def install(args):
     if pool.exists() and any(pool.iterdir()):
         raise ValueError("refusing to initialize unowned persistent pool state")
     pool.mkdir(mode=0o700, exist_ok=True)
-    for name, length in (('data', size), ('metadata', METADATA_BYTES)):
+    # Metadata is preallocated so a pool commit never meets host ENOSPC. Data
+    # is sparse: it takes host space only as blocks are provisioned, and the
+    # lifecycle's host free-space floor stops new guests before the host fills.
+    for name, length, preallocate in (('data', size, False), ('metadata', METADATA_BYTES, True)):
         path = pool / name
         if not path.exists() and not path.is_symlink():
-            # Preallocation reserves the full bounded capacity on the retained SSD.
             with path.open('xb') as stream:
                 os.fchmod(stream.fileno(), 0o600)
-            run('fallocate', '-l', str(length), str(path))
+                if not preallocate:
+                    os.ftruncate(stream.fileno(), length)
+            if preallocate:
+                run('fallocate', '-l', str(length), str(path))
         check_backing_file(path, length)
     config['backing_files'] = backing_identities(pool)
     run('tar', '--zstd', '-xf', str(archive), '-C', '/', timeout=300)

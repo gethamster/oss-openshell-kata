@@ -1,5 +1,6 @@
 //! Native lifecycle transactions, bound to host observations and one creation nonce.
 mod boot;
+mod host_storage;
 use super::observation::{host_process, storage_device, verify_storage};
 use super::{
     command::{Node, NodeTransport},
@@ -14,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use boot::{node_boot_id, recover_boot_network};
+use host_storage::admit_host_storage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -249,6 +251,7 @@ async fn execute_locked(
         ) {
             bail!("container absence could not be confirmed before creation");
         }
+        admit_host_storage(&node, settings, policy.resources.disk_mib).await?;
         let node_boot = node_boot_id(&node).await?;
         let deadline = policy
             .resources

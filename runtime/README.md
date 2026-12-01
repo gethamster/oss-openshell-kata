@@ -215,18 +215,79 @@ x86 PCI block transport, and installs the five entrypoints in
 `/opt/openshell-kata`. It requires a dedicated containerd configuration and
 refuses to replace an unrelated one.
 
-A 1280 GiB preallocated thin pool plus 1 GiB metadata file bounds retained SSD
-use. Each private snapshot is capped at 256 GiB, so more than four full guests
+A 1280 GiB thin pool plus 1 GiB metadata file bounds retained SSD use. Each
+private snapshot is capped at 256 GiB, so more than four full guests
 overcommit the pool: a guest write that finds the pool exhausted fails with an
 I/O error (`error_if_no_space`) rather than blocking or touching another
 guest's blocks. Watch `dmsetup status openshell-kata-pool` data usage. Mandatory
-zeroing prevents recycled block disclosure. Containerd metadata
-and snapshotter state live beside the pool on the retained filesystem. Setup
-never truncates or resizes existing backing files. It pins their filesystem UUID
-and inode identities, rejects partial or unowned pool state, and treats a
+zeroing prevents recycled block disclosure.
+
+The pool's data file is sparse: setup creates it at its full logical size
+without reserving host blocks, so it takes SSD space only as the pool
+provisions blocks (`du` shows real use, `ls -l` the bound). The metadata file
+stays fully preallocated. A guest discard is unmapped by the pool and, through
+the default `discard_passdown`, punched back out of the data file; blocks freed
+by deleting a guest disk stay allocated in the file until an offline trim
+(below), so the file keeps its high-water mark between trims.
+
+Because the data file is sparse, the host filesystem can fill before the pool
+does. That fails closed. Pool metadata never needs new host space, and dm-thin
+maps a block only after its data write succeeds, so a host `ENOSPC` reaches the
+writing guest as an I/O error, like `error_if_no_space`; the pool stays
+writable and every existing mapping stays intact. The only damage is that the
+few blocks being provisioned at that moment stay allocated in the pool's space
+map; offline `thin_check` reports them as leaked and `thin_check --auto-repair`
+returns them. To keep that the exception, the lifecycle refuses a new guest
+unless the pool directory's filesystem has room for that guest's whole disk
+(256 GiB on `foundry-build`). A refusal fails the create with `thin pool host
+filesystem has <n> bytes free, below the <floor>-byte admission floor` and logs
+the same warning, which is the signal to free host space or trim the pool. Running guests are not stopped by the floor.
+
+Containerd metadata and snapshotter state live beside the pool on the retained
+filesystem. Setup never truncates or resizes existing backing files. It pins
+their filesystem UUID and inode identities, rejects partial or unowned pool state, and treats a
 matching installation as a verified no-op. The boot service reconstructs
 loop and device-mapper identities before starting containerd and explicitly
 requires the retained mount.
+
+### Reclaiming a preallocated pool file
+
+A node installed before the data file was sparse keeps a fully allocated file
+(`du -h data` equals `ls -lh data`). Setup never resizes or recreates it, and
+recreating it would destroy retained guest disks. Reclaim the unused part in
+place during a planned node reboot, when no guest can hold the pool open.
+`<pool>` is the `--pool-dir` (on Foundry, `/var/lib/system/kata/pool`):
+
+1. In `<pool>`, record the starting point: `du -B1 data`, `stat -c %i data`, and
+   `dmsetup status openshell-kata-pool`. `thin_trim --version` must be 1.0 or
+   later (thin-provisioning-tools 1.x). Do not use 0.9.x: its `thin_trim` also
+   discards the last mapped block of each run, zeroing live guest data.
+2. Hold the pool down across the reboot:
+   `systemctl mask openshell-kata-pool.service`. containerd requires that unit,
+   so it stays down too and no guest starts. Reboot the node.
+3. Confirm nothing uses the files: `dmsetup info openshell-kata-pool` reports no
+   device and `losetup --associated <pool>/data` and `.../metadata` print nothing.
+4. Attach both files and check the metadata before anything is discarded:
+   `meta=$(losetup --find --show <pool>/metadata)`,
+   `data=$(losetup --find --show <pool>/data)`, then `thin_check "$meta"`. If it
+   reports only leaked data blocks (left by a host `ENOSPC`), run
+   `thin_check --auto-repair "$meta"` and check again. On any other error,
+   stop: detach both and escalate instead of trimming.
+5. `thin_trim --metadata-dev "$meta" --data-dev "$data"`. It discards only data
+   blocks the metadata does not map, and the loop device punches each one out
+   of the file; mapped guest blocks are untouched. `fallocate --dig-holes` is
+   not a substitute: it reclaims nothing from preallocated never-written
+   ranges, and blocks freed by deleted guests still hold their old data.
+6. `losetup --detach "$data"` and `losetup --detach "$meta"`. Check that
+   `ls -l data` (logical size) and `stat -c %i data` are unchanged and `du -B1
+   data` dropped to about the pool's used data blocks.
+7. `systemctl unmask openshell-kata-pool.service`, then
+   `systemctl start openshell-kata-pool.service containerd.service` and run
+   `runtime/setup-linux.sh --verify`; it must print `node_verified:true`.
+   Resume the adapter as after any node reboot.
+
+The same steps reclaim blocks freed by deleted guests on any later node; the
+file's inode, size and filesystem stay the identities `node.json` pins.
 
 A separate localhost-only SSH daemon on port 22220 provides the node hop with
 fixed host pinning. Its client cannot run interactive host commands; only trusted

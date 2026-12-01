@@ -179,6 +179,10 @@ class NativeSetupIntegrationTests(unittest.TestCase):
             orphan.unlink()
             evidence = node.install(args)
             self.assertTrue(evidence['node_verified'])
+            # The data file is sparse: full logical size, no host blocks reserved.
+            data_info = (args.pool_dir / 'data').stat()
+            self.assertEqual(data_info.st_size, 4096)
+            self.assertEqual(data_info.st_blocks, 0)
             self.assertEqual(evidence['max_sandboxes'], 4)
             # An existing node adopts a new capacity in place without reinstalling.
             args.max_sandboxes = 48
@@ -211,7 +215,7 @@ class NativeSetupIntegrationTests(unittest.TestCase):
             direct.clear()
             node.verify(evidence)
             self.assertEqual(direct, set(loop_devices.values()))
-            self.assertEqual(sum(call[0] == 'fallocate' for call in commands), 2)
+            self.assertEqual([call[-1] for call in commands if call[0] == 'fallocate'], [str(args.pool_dir / 'metadata')])
             self.assertEqual(sum(call[0] == 'tar' for call in commands), 1, 'repeat setup must not replace running runtime files')
             lost = data.with_name('data.recovery-evidence')
             data.rename(lost)
@@ -219,7 +223,7 @@ class NativeSetupIntegrationTests(unittest.TestCase):
                 node.install(args)
             self.assertFalse(data.exists(), 'lost backing file must never be silently recreated')
             self.assertEqual(lost.read_bytes()[:8], b'RETAINED')
-            self.assertEqual(sum(call[0] == 'fallocate' for call in commands), 2)
+            self.assertEqual([call[-1] for call in commands if call[0] == 'fallocate'], [str(args.pool_dir / 'metadata')])
             with data.open('xb') as stream:
                 stream.truncate(4096)
                 os.fchmod(stream.fileno(), 0o600)
