@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     tempfile::TempDir,
     StateDirectory,
     Settings,

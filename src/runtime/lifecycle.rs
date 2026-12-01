@@ -1,7 +1,7 @@
 //! Native lifecycle transactions, bound to host observations and one creation nonce.
+mod adoption;
 mod boot;
 mod host_storage;
-mod reattach;
 use super::observation::{host_process, storage_device, verify_storage};
 use super::{
     command::{Node, NodeTransport},
@@ -356,21 +356,19 @@ async fn execute_locked(
             // As a restart: the admitted resources and filesystem, with
             // networking narrowed to deny-all until the re-attached supervisor
             // applies the gateway's current policy. The guest keeps running:
-            // the host tunnel is reopened, the previous generation ended and
-            // command execution proved, then `observe` proves its process,
+            // the host tunnel is reopened, command execution proved and the
+            // previous generation ended, then `observe` proves its process,
             // storage, fence and watchdog.
             if !restart_policy(&policy, &record.policy) {
                 bail!(
                     "adoption requires the same resource/filesystem policy with deny-all networking"
                 );
             }
-            reattach::reattach(&reattach::NodeGuest {
-                node: &node,
-                state,
-                id,
-                record: &record,
-            })
-            .await?;
+            // The host tunnel ended with the previous adapter; without it the
+            // guest could pass every proof below and still run no command.
+            let guest = adoption::reach(&node, state, id, &record).await?;
+            let ended = adoption::end_previous_generation(&node, &guest).await?;
+            tracing::info!(sandbox = %id, %ended, "ended the previous generation's processes before adoption");
             network::update(&node, &settings.node_binary, id, &policy, nonce).await?;
             let adopted = Record { policy, ..record };
             state.write(id, &adopted)?;
@@ -380,6 +378,11 @@ async fn execute_locked(
             if policy.digest()? != record.policy.digest()? {
                 bail!("policy digest changed without applying an update");
             }
+            // Exec and relays use the host tunnel, so a guest that cannot run a
+            // command through it is not Ready, whatever else it proves. A dead
+            // tunnel is not reopened here: it fails verification, and the guest
+            // is stopped, or kept again only through a fresh adoption.
+            adoption::prove_reachable(&node, &record).await?;
             record
         }
         _ => bail!("unsupported lifecycle transition"),

@@ -31,6 +31,8 @@ pub struct Node {
     transport: NodeTransport,
     #[cfg(test)]
     test_runner: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    test_ssh: Option<std::path::PathBuf>,
 }
 
 impl Node {
@@ -59,6 +61,8 @@ impl Node {
             transport,
             #[cfg(test)]
             test_runner: None,
+            #[cfg(test)]
+            test_ssh: None,
         })
     }
 
@@ -66,6 +70,15 @@ impl Node {
     pub(crate) fn test_runner(self, path: std::path::PathBuf) -> Self {
         Self {
             test_runner: Some(path),
+            ..self
+        }
+    }
+
+    /// Run this program in place of every host `ssh` (tunnel and guest sessions).
+    #[cfg(test)]
+    pub(crate) fn test_ssh(self, path: std::path::PathBuf) -> Self {
+        Self {
+            test_ssh: Some(path),
             ..self
         }
     }
@@ -129,7 +142,13 @@ impl Node {
         timeout: Duration,
         input: Option<&[u8]>,
     ) -> Result<Output> {
-        let mut command = Command::new(program.as_ref());
+        let program: &OsStr = program.as_ref();
+        #[cfg(test)]
+        let program = match &self.test_ssh {
+            Some(ssh) if program == OsStr::new("ssh") => ssh.as_os_str(),
+            _ => program,
+        };
+        let mut command = Command::new(program);
         command
             .args(args)
             .env_clear()

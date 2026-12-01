@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 const SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(20);
 const READINESS_DEADLINE: Duration = Duration::from_secs(180);
+#[cfg(not(test))]
+const EXEC_PROOF_DEADLINE: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const EXEC_PROOF_DEADLINE: Duration = Duration::from_secs(2);
+const EXEC_PROOF: &str = "printf exec-ok";
 const PING_COMMAND: &str = "curl --fail --silent --show-error --max-time 2 --unix-socket /var/run/docker.sock http://localhost/_ping";
 
 /// Generate a unique client identity and guest host key in one private state directory.
@@ -188,6 +193,33 @@ pub async fn wait_ready(node: &Node, guest: &Guest) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     bail!("guest SSH or Docker did not become ready within 180 seconds")
+}
+
+/// Prove a command runs in the guest through its host tunnel, as exec and
+/// relays need. Retries briefly for a tunnel that has just been reopened.
+///
+/// # Errors
+/// Reports the last SSH failure when no command ran within the deadline.
+pub async fn prove_exec(node: &Node, guest: &Guest) -> Result<()> {
+    let args = guest_arguments(guest, EXEC_PROOF)?;
+    let started = Instant::now();
+    loop {
+        let failure = match node.raw_command("ssh", &args, SSH_COMMAND_TIMEOUT).await {
+            Ok(output) if output.status.success() && output.stdout.trim_ascii() == b"exec-ok" => {
+                return Ok(());
+            }
+            Ok(output) => format!(
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        if started.elapsed() >= EXEC_PROOF_DEADLINE {
+            bail!("no command ran in the guest through its host tunnel ({failure})");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 fn node_ssh_config(node: &Node) -> Result<PathBuf> {
