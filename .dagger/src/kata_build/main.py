@@ -1,5 +1,6 @@
 """Build and retain the Kata adapter binaries for managed publication."""
 import json
+import tomllib
 from typing import Annotated
 import dagger
 from dagger import DefaultPath, dag, function, object_type
@@ -7,6 +8,17 @@ from dagger import DefaultPath, dag, function, object_type
 RUST = "rust@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959"
 UBUNTU = "ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11"
 PLATFORMS = {"linux/amd64": "linux-amd64", "linux/arm64": "linux-arm64"}
+TOOLCHAIN = "1.98.0"
+# The cache volumes persist between builds of one project and branch (dagger.json
+# declares the guard). Every cargo run holds scripts/cache-guard.sh's lock on the
+# registry volume, stamps the source newer than any cached output (Git checkouts
+# carry a 1970 mtime, which would make cargo reuse the previous commit's crate)
+# and keeps each volume under its bound. Targets are keyed by platform, toolchain
+# and profile. scripts/cache-guard-test.sh shows the stale build and the guard:
+#   docker run --rm -v "$PWD/scripts:/scripts:ro" rust:1.98.0-bookworm sh /scripts/cache-guard-test.sh
+CACHE_LOCK = "/usr/local/cargo/registry/.cache-guard.lock"
+CACHE_BOUNDS = ["--bound", "/usr/local/cargo/registry", "8", "--bound", "/usr/local/cargo/git", "4",
+                "--bound", "/target", "40"]
 
 
 @object_type
@@ -22,10 +34,10 @@ class KataBuild:
                   .with_env_variable("PATH", "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
                   .with_env_variable("RUSTUP_HOME", "/usr/local/rustup")
                   .with_env_variable("CARGO_HOME", "/usr/local/cargo")
-                  .with_env_variable("RUSTUP_TOOLCHAIN", "1.98.0")
+                  .with_env_variable("RUSTUP_TOOLCHAIN", TOOLCHAIN)
                   .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("kata-cargo-registry"))
                   .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("kata-cargo-git"))
-                  .with_mounted_cache("/target", dag.cache_volume("kata-target-" + platform.replace("/", "-")))
+                  .with_mounted_cache("/target", dag.cache_volume(f"kata-target-{platform.replace('/', '-')}-{TOOLCHAIN}-release"))
                   .with_env_variable("CARGO_TARGET_DIR", "/target")
                   .with_env_variable("CARGO_INCREMENTAL", "1")
                   .with_env_variable("CC", "clang")
@@ -38,15 +50,31 @@ class KataBuild:
             result = result.with_env_variable(name, value)
         return result
 
-    @function
-    async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> str:
-        return await (self.container(platform, source, variables)
-                      .with_exec(["cargo", "test", "--locked", "--release", "--all-targets", "--all-features"])
-                      .with_exec(["cargo", "run", "--locked", "--release", "--bin", "kata-dev", "--", "verify-upstream"]).stdout())
+    @staticmethod
+    def guarded(command: list[str], *fresh: str) -> list[str]:
+        """COMMAND under the cache guard; each FRESH file must come from this run."""
+        checks = [arg for path in fresh for arg in ("--fresh", path)]
+        return ["sh", "scripts/cache-guard.sh", "--lock", CACHE_LOCK, *CACHE_BOUNDS, *checks, "--", *command]
+
+    @staticmethod
+    async def binaries(source: dagger.Directory) -> list[str]:
+        """The binaries scripts/package-managed.py ships: the package's and each src/bin target's."""
+        package = tomllib.loads(await source.file("Cargo.toml").contents())["package"]["name"]
+        targets = sorted(name[:-3] for name in await source.directory("src/bin").entries() if name.endswith(".rs"))
+        return ["/target/release/" + name for name in [package, *targets]]
 
     @function
-    def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
+    async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> str:
+        # One guarded run, so the second command reuses what the first compiled.
+        return await (self.container(platform, source, variables)
+                      .with_exec(self.guarded(["sh", "-ec", "cargo test --locked --release --all-targets --all-features"
+                                               " && cargo run --locked --release --bin kata-dev -- verify-upstream"]))
+                      .stdout())
+
+    @function
+    async def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
         return (self.container(platform, source, variables)
-                .with_exec(["cargo", "build", "--locked", "--release", "--all-features", "--bins"])
+                .with_exec(self.guarded(["cargo", "build", "--locked", "--release", "--all-features", "--bins"],
+                                        *await self.binaries(source)))
                 .with_exec(["python3", "scripts/package-managed.py", "--target-dir", "/target/release", "--platform", PLATFORMS[platform], "--output", "/output"])
                 .directory("/output"))
