@@ -37,6 +37,32 @@ fn rebuildable(full: &str, name: &OsStr, siblings: &[OsString]) -> bool {
         || (name == "node_modules" && beside("package.json"))
 }
 
+/// The agent harness's own state under `/sandbox/.adam` that a move leaves out
+/// (Foundry, 1 Dec 2026: a 6.5 GB `adam.db` passed the byte limit and 126,683 files
+/// under `.adam/sandbox` passed the entry limit, so a workspace image update parked):
+/// - `adam.db` and its SQLite side files: the harness session store. Studio keeps
+///   every conversation's history and continues a later message in a new harness
+///   session seeded from it, and a replacement sandbox already starts without it.
+/// - `sandbox`: each conversation's scratch directory, removed after a week idle.
+/// - `cache`: harness caches it recreates on demand.
+///
+/// Agent definitions (`compile`, `discovery`) still move; the owner manages them.
+const HARNESS_DIRECTORIES: [&str; 2] = [".adam/sandbox", ".adam/cache"];
+const HARNESS_FILES: [&str; 4] = [
+    ".adam/adam.db",
+    ".adam/adam.db-wal",
+    ".adam/adam.db-shm",
+    ".adam/adam.db-journal",
+];
+
+/// Whether an entry is harness state a move leaves out (see [`HARNESS_DIRECTORIES`]).
+/// Only real directories and regular files qualify; a link of the same name still
+/// moves as link text.
+fn harness_state(full: &str, metadata: &cap_std::fs::Metadata) -> bool {
+    (metadata.is_dir() && HARNESS_DIRECTORIES.contains(&full))
+        || (metadata.is_file() && HARNESS_FILES.contains(&full))
+}
+
 fn reserved(name: &str) -> bool {
     name == ".system-processes" || name == ".system-quiesced" || name.starts_with(".system-import-")
 }
@@ -119,8 +145,9 @@ fn special_kind(file_type: cap_std::fs::FileType) -> Option<&'static str> {
 }
 
 /// Export files, directories and confined relative symlinks in canonical order,
-/// leaving out rebuildable build output (see [`rebuildable`]) and runtime-only special
-/// files (see [`special_kind`]), each of which is named on its own line in `log`. The
+/// leaving out rebuildable build output (see [`rebuildable`]), the agent harness's own
+/// state (see [`harness_state`]) and runtime-only special files (see [`special_kind`]).
+/// Harness state and special files are each named on their own line in `log`. The
 /// byte and entry limits apply to what is left.
 pub fn export(workspace: &Workspace, output: impl Write, mut log: impl Write) -> Result<()> {
     super::process::verify_frozen_export(workspace)?;
@@ -156,6 +183,13 @@ fn export_dir<W: Write>(directory: &Dir, prefix: &Path, state: &mut Export<'_, W
         let full = path(&full)?;
         let metadata = directory.symlink_metadata(name)?;
         if metadata.is_dir() && rebuildable(&full, name, &names) {
+            continue;
+        }
+        if harness_state(&full, &metadata) {
+            writeln!(
+                state.log,
+                "kata-workspace: left out harness state /sandbox/{full}: the agent rebuilds it"
+            )?;
             continue;
         }
         if let Some(kind) = special_kind(metadata.file_type()) {
