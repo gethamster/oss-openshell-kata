@@ -15,6 +15,10 @@ use uuid::Uuid;
 #[path = "process_cancellation.rs"]
 mod cancellation;
 
+#[cfg(target_os = "linux")]
+#[path = "process_evidence.rs"]
+mod evidence;
+
 const RECORD_DIRECTORY: &str = ".system-processes";
 const MAX_COMMAND_BYTES: usize = 128 * 1024;
 const MAX_RECORD_BYTES: u64 = 4096;
@@ -46,6 +50,12 @@ pub async fn run(workspace: &Workspace, id: &str, command: &str) -> Result<i32> 
         return Ok(125);
     }
     if cancelled(workspace, id)? {
+        // This launch honors the marker; a fixed command ID must not stay cancelled.
+        #[cfg(target_os = "linux")]
+        {
+            let _lock = lock_records(&process_directory(workspace)?)?;
+            evidence::consume_marker(workspace, id)?;
+        }
         return Ok(137);
     }
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
@@ -150,7 +160,10 @@ pub fn kill(workspace: &Workspace, id: &str) -> Result<()> {
                     acknowledged == record,
                     "workspace cancellation acknowledgement changed"
                 );
-                return Ok(());
+                // The request is answered: clear it so a restart under the same
+                // command ID starts clean.
+                let _lock = lock_records(&process_directory(workspace)?)?;
+                return evidence::consume_acknowledged(workspace, id, &record);
             }
             ensure!(
                 !drain_failed(workspace, id)?,
@@ -249,10 +262,11 @@ fn lock_records(directory: &Dir) -> Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn stale_record(workspace: &Workspace, id: &str) -> Result<bool> {
-    let Some(record) = read_record(workspace, id)? else {
-        return Ok(false);
-    };
+    let record = read_record(workspace, id)?;
     if id.ends_with(".hold") {
+        let Some(record) = record else {
+            return Ok(false);
+        };
         ensure!(
             read_record(workspace, &format!("{id}-exit"))?.is_none(),
             "workspace holder has a retained stop request"
@@ -260,23 +274,13 @@ fn stale_record(workspace: &Workspace, id: &str) -> Result<bool> {
         require_stale(&record)?;
         return Ok(true);
     }
-    let command = id;
-    let directory = process_directory(workspace)?;
-    for suffix in [
-        "capability.json",
-        "cancel.json",
-        "cancel-ack.json",
-        "cancelled",
-        "drain-failed",
-    ] {
-        match directory.symlink_metadata(format!("{command}.{suffix}")) {
-            Ok(_) => anyhow::bail!("workspace process has retained {suffix} evidence"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(record) = &record {
+        require_stale(record)?;
     }
-    require_stale(&record)?;
-    Ok(true)
+    // Evidence from a controller that is gone is retired even without a record,
+    // so the new controller never reads an earlier controller's request.
+    evidence::retire(workspace, id, record.as_ref())?;
+    Ok(record.is_some())
 }
 
 #[cfg(target_os = "linux")]
@@ -410,7 +414,11 @@ fn cleanup_record(workspace: &Workspace, id: &str, pid: u32) -> Result<()> {
     if let Some(record) = read_record(workspace, id)? {
         ensure!(record.pid == pid, "workspace process record was replaced");
         #[cfg(target_os = "linux")]
-        require_stale(&record)?;
+        {
+            require_stale(&record)?;
+            // Our controller checked the marker after publishing, so it took effect.
+            evidence::consume_marker(workspace, id)?;
+        }
         directory.remove_file(format!("{id}.json"))?;
         super::files::sync_directory(&directory)?;
     }
