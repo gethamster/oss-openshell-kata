@@ -395,6 +395,14 @@ impl Store {
             let retained = Retained::new(sandbox, snapshot.runtime_identity, snapshot.generation);
             match admission {
                 Ok(()) => recovered.admitted.push(retained),
+                // A check that could not complete is not a refusal: fail recovery
+                // before anything is deleted, keep every record, and try again later.
+                Err(error) if crate::config::AdmissionUnavailable::is(&error) => {
+                    return Err(error.context(format!(
+                        "recovery cannot check sandbox {}; its record and storage are kept",
+                        retained.sandbox.id
+                    )));
+                }
                 Err(error) => recovered.retired.push(Retired {
                     retained,
                     reason: format!("{error:#}"),

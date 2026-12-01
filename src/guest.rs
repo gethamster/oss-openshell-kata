@@ -480,10 +480,15 @@ pub async fn verify_runtime(
     )
 }
 
+/// The launcher's answer to a workspace grant lookup. A `refusal` is a
+/// completed lookup that found a grant it cannot honor, such as a malformed
+/// annotation; it is never confused with a lookup that did not complete.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceOrigin {
     origin: Option<crate::network::Endpoint>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 fn origin_command(config: &Config, workspace: &str) -> std::process::Command {
@@ -498,11 +503,22 @@ fn origin_command(config: &Config, workspace: &str) -> std::process::Command {
     command
 }
 
+/// Read a lookup's answer. A failed or unreadable answer is unavailable, not a
+/// refusal; a launcher refusal or an invalid grant is a completed refusal.
 fn decode_origin(output: &std::process::Output) -> Result<Option<crate::network::Endpoint>> {
+    use crate::config::AdmissionUnavailable;
     if !output.status.success() {
-        bail!("workspace origin lookup failed");
+        return Err(
+            anyhow::anyhow!("workspace origin lookup failed ({})", output.status)
+                .context(AdmissionUnavailable),
+        );
     }
-    let decoded: WorkspaceOrigin = serde_json::from_slice(&output.stdout)?;
+    let decoded: WorkspaceOrigin = serde_json::from_slice(&output.stdout)
+        .context("workspace origin lookup answer unreadable")
+        .context(AdmissionUnavailable)?;
+    if let Some(refusal) = decoded.refusal {
+        bail!("workspace origin refused: {refusal}");
+    }
     if let Some(origin) = &decoded.origin {
         crate::network::validate_workspace_origin(origin)?;
     }
@@ -518,10 +534,10 @@ pub fn workspace_origin_blocking(
     if config.hosted_network_config.is_none() {
         return Ok(None);
     }
-    decode_origin(&bounded_blocking_output(
-        origin_command(config, workspace),
-        ORIGIN_LOOKUP_DEADLINE,
-    )?)
+    let output = bounded_blocking_output(origin_command(config, workspace), ORIGIN_LOOKUP_DEADLINE)
+        .context("workspace origin lookup failed")
+        .context(crate::config::AdmissionUnavailable)?;
+    decode_origin(&output)
 }
 
 /// How long a workspace grant lookup may take before admission fails closed.
@@ -562,9 +578,11 @@ pub async fn workspace_origin(
     }
     let output = bounded_output(
         Command::from(origin_command(config, workspace)),
-        Duration::from_secs(15),
+        ORIGIN_LOOKUP_DEADLINE,
     )
-    .await?;
+    .await
+    .context("workspace origin lookup failed")
+    .context(crate::config::AdmissionUnavailable)?;
     decode_origin(&output)
 }
 

@@ -1,6 +1,27 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use std::{collections::BTreeMap, fmt, path::PathBuf};
+
+/// An admission check that could not complete: the operator's policy could not
+/// be read, or a workspace grant lookup failed, timed out or answered
+/// unreadably. It is not a refusal. Recovery keeps the record and storage of a
+/// sandbox it cannot check and fails, so it runs again later; nothing starts
+/// on an unchecked grant.
+#[derive(Debug, Clone, Copy)]
+pub struct AdmissionUnavailable;
+
+impl fmt::Display for AdmissionUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("admission check unavailable")
+    }
+}
+
+impl AdmissionUnavailable {
+    /// Whether `error` is an incomplete check rather than a refusal.
+    pub fn is(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
 
 /// Validated immutable target identifier used at runtime boundaries.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -345,7 +366,8 @@ impl Config {
         match self.runtime_profile {
             RuntimeProfile::Local => {
                 if let Some(path) = &self.vm_policy {
-                    let policy = crate::profile::VmPolicy::load(path)?;
+                    let policy =
+                        crate::profile::VmPolicy::load(path).context(AdmissionUnavailable)?;
                     crate::admission::compile_request_for_images(
                         sandbox,
                         &policy,
@@ -363,7 +385,8 @@ impl Config {
             RuntimeProfile::Kubernetes => {
                 let selected = self.for_sandbox(sandbox);
                 if let Some(path) = &self.hosted_network_config {
-                    let operator = crate::kubernetes::HostedNetworkConfig::load(path)?;
+                    let operator = crate::kubernetes::HostedNetworkConfig::load(path)
+                        .context(AdmissionUnavailable)?;
                     let origin = crate::guest::workspace_origin_blocking(self, &sandbox.workspace)?;
                     crate::hosted::validate_brokered_request(
                         sandbox,
