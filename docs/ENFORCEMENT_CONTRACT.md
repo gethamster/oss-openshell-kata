@@ -424,7 +424,10 @@ authenticated Start adopts it again, repeating every step above, before the
 supervisor re-attaches and applies the gateway's policy through the ordinary
 update. Every later `verify` also proves a command runs through the tunnel and
 does not reopen one that died, so a guest that exec and relays cannot reach
-fails verification and is stopped; it is never Ready while unreachable. A guest
+fails verification and is stopped; it is never Ready while unreachable. That
+proof is bounded at 10 seconds (5 seconds per attempt), well inside the
+supervisor's 20-second revalidation bound, and running out of time counts as a
+failed verification, never as host contention that the grace defers. A guest
 that fails either adoption is stopped (at recovery) or restarted (at Start) as
 before, and one that no Start re-attaches within `--adoption-grace-secs`
 (default 300) is stopped. The gateway does not start a kept guest by itself: on

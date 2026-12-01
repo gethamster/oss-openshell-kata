@@ -264,6 +264,7 @@ case " $* " in
   *" -O check "*) [ -e '{flags}/alive' ] && exit 0; echo "Control socket connect: Connection refused" >&2; exit 255 ;;
   *" -M "*) [ -e '{flags}/no-master' ] && {{ echo "bind: Address in use" >&2; exit 255; }}; touch '{flags}/alive'; exit 0 ;;
 esac
+[ -e '{flags}/exec-hang' ] && exec sleep 30
 if [ ! -e '{flags}/alive' ] || [ -e '{flags}/exec-refused' ]; then
   echo "ssh: connect to host 127.0.0.1 port 2222: Connection refused" >&2; exit 255
 fi
@@ -382,5 +383,47 @@ async fn adoption_fails_visibly_when_the_tunnel_exec_or_the_kill_fails() {
     assert!(
         format!("{error:#}").contains("processes survived: 42"),
         "{error:#}"
+    );
+}
+
+/// Canary on Foundry, 1 December 2026: with the tunnel killed after adoption,
+/// verify's exec proof outlasted the supervisor's 20 s revalidation bound, the
+/// missed bound was deferred as contention, and the guest stayed Ready but
+/// unreachable for 286 s. A proof that cannot run a command now ends well
+/// inside that bound as a verified failure, never a missed deadline.
+#[tokio::test]
+async fn a_hung_exec_proof_fails_verify_quickly_and_never_as_contention() {
+    let (files, state, _settings, node, record, _document) = super::super::reboot_tests::fixture();
+    let node = node.test_ssh(fake_ssh(files.path()));
+    reach(&node, &state, "one", &record).await.expect("adopted");
+    std::fs::write(files.path().join("exec-hang"), "").expect("flag");
+    let started = std::time::Instant::now();
+    let error = prove_reachable(&node, &record)
+        .await
+        .expect_err("a guest no command reaches fails verify");
+    // Tests scale the 10 s verify budget to 1 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !crate::guest::is_deadline(&error),
+        "a failed proof is a verified failure, not contention: {error:#}"
+    );
+    assert!(
+        !crate::supervisor::revalidation_deferrable(&error, Duration::ZERO),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("no command ran in the guest through its host tunnel"));
+}
+
+#[test]
+fn the_verify_exec_proof_ends_well_inside_the_revalidation_bound() {
+    let bound = transport::VERIFY_EXEC_PROOF.bound();
+    assert!(
+        bound.saturating_add(Duration::from_secs(5)) <= crate::supervisor::REVALIDATION_DEADLINE,
+        "verify's exec proof ({bound:?}) must leave room for the rest of verify within {:?}",
+        crate::supervisor::REVALIDATION_DEADLINE
     );
 }

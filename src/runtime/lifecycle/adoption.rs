@@ -38,7 +38,7 @@ pub(super) async fn reach(
     )
     .await
     .context("reopening the host tunnel to the guest")?;
-    transport::prove_exec(node, &guest).await?;
+    transport::prove_exec(node, &guest, transport::ADOPTION_EXEC_PROOF).await?;
     Ok(guest)
 }
 
@@ -49,7 +49,12 @@ pub(super) async fn reach(
 /// # Errors
 /// Reports a guest that runs no command through the tunnel.
 pub(super) async fn prove_reachable(node: &Node, record: &Record) -> Result<()> {
-    transport::prove_exec(node, &record.route.guest(None)).await
+    transport::prove_exec(
+        node,
+        &record.route.guest(None),
+        transport::VERIFY_EXEC_PROOF,
+    )
+    .await
 }
 
 /// End the command processes the previous generation left in the guest: every
