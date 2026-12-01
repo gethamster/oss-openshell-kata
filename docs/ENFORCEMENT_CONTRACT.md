@@ -411,16 +411,25 @@ guest agent responding to a signal. Command cancellation and VM termination
 remain separate operations; detached Docker services may outlive one command.
 
 A restarted native adapter may keep a guest that is still running instead of
-stopping it, but only one that still proves its enforcement: the lifecycle's
-`adopt` ends every process the previous generation left under the sandbox
-user, narrows networking to deny-all as a restart does, and observes the
-guest's hypervisor process, private storage, network fence and pinned watchdog
-against a fresh nonce. Its lifetime deadline and watchdog are unchanged. The
-kept guest still reports Stopped with Ready false and keeps no credentials. A
-fresh authenticated Start adopts it again before the supervisor re-attaches and
-applies the gateway's policy through the ordinary update; a guest that fails
-either adoption is stopped or restarted as before, and one no Start re-attaches
-within `--adoption-grace-secs` (default 300) is stopped.
+stopping it, but only one that still proves its enforcement. The adapter's
+restart ends the host's SSH tunnel to every guest, so the lifecycle's `adopt`
+first reopens it; a tunnel that cannot be reopened fails adoption. Over that
+tunnel it then ends every process of the sandbox user except its own command
+and session, including the processes of Docker containers run as that user
+(`--user 1000`); root-owned guest services and containers keep running. It
+proves that the kill ran and that no such process remains, and either failure
+fails adoption. It then narrows networking to deny-all as a restart does and
+observes the guest's hypervisor process, private storage, network fence and
+pinned watchdog against a fresh nonce. Its lifetime deadline and watchdog are
+unchanged. The kept guest still reports Stopped with Ready false and keeps no
+credentials. A fresh authenticated Start adopts it again, repeating every step
+above, before the supervisor re-attaches and applies the gateway's policy
+through the ordinary update. A guest that fails either adoption is stopped (at
+recovery) or restarted (at Start) as before, and one that no Start re-attaches
+within `--adoption-grace-secs` (default 300) is stopped. The gateway does not
+start a kept guest by itself: on Foundry the lifecycle owner issues the fresh
+Start when it restarts the sandbox it sees Stopped, and without that Start the
+guest is stopped at the end of the grace.
 
 A host PID cgroup measures VMM threads, not guest processes. Version 1 makes no
 guest PID-count, guest syscall, selective execution, or guest-executable identity
