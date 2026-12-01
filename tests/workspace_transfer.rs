@@ -325,3 +325,84 @@ fn rebuildable_build_output_is_left_out_of_the_move() {
         std::path::Path::new("../app")
     );
 }
+
+/// Foundry, 1 Dec 2026: a team workspace image update failed on the byte limit
+/// (`.adam/adam.db`, 6.5 GB) and then the entry limit (126,683 files under
+/// `.adam/sandbox`). Harness state stays behind, past both limits; definitions move.
+#[test]
+fn harness_session_store_and_scratch_are_left_out_of_the_move() {
+    let source = tempfile::tempdir().expect("source");
+    let root = source.path();
+    for dir in [".adam/sandbox/sessions/a", ".adam/cache/x", ".adam/compile"] {
+        fs::create_dir_all(root.join(dir)).expect("dir");
+    }
+    // Past the entry limit on its own.
+    for n in 0..100_001 {
+        fs::write(root.join(format!(".adam/sandbox/sessions/a/{n}")), b"").expect("scratch");
+    }
+    // Past the byte limit on its own, without writing a gigabyte.
+    let db = fs::File::create(root.join(".adam/adam.db")).expect("db");
+    db.set_len(1024 * 1024 * 1024 + 1).expect("sparse db");
+    for side in ["adam.db-wal", "adam.db-shm", "adam.db-journal"] {
+        fs::write(root.join(".adam").join(side), b"x").expect("side file");
+    }
+    fs::write(root.join(".adam/compile/manifest.json"), b"{}").expect("definitions");
+    fs::write(root.join(".adam/adam.db.notes"), b"keep").expect("similar name");
+    fs::create_dir_all(root.join("app/.adam/sandbox")).expect("nested");
+    let source = Workspace::open(root).expect("source capability");
+    let mut archive = Vec::new();
+    let mut log = Vec::new();
+    workspace::export(&source, &mut archive, &mut log).expect("export");
+    let log = String::from_utf8(log).expect("log");
+    for gone in [
+        ".adam/adam.db",
+        ".adam/adam.db-wal",
+        ".adam/sandbox",
+        ".adam/cache",
+    ] {
+        assert!(
+            log.contains(&format!("left out harness state /sandbox/{gone}:")),
+            "{log}"
+        );
+    }
+    let target = tempfile::tempdir().expect("target");
+    let target_workspace = Workspace::open(target.path()).expect("target capability");
+    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    let moved = target.path();
+    for gone in [
+        ".adam/adam.db",
+        ".adam/adam.db-wal",
+        ".adam/adam.db-shm",
+        ".adam/adam.db-journal",
+        ".adam/sandbox",
+        ".adam/cache",
+    ] {
+        assert!(!moved.join(gone).exists(), "{gone} should be left out");
+    }
+    assert!(moved.join(".adam/compile/manifest.json").is_file());
+    assert!(moved.join(".adam/adam.db.notes").is_file());
+    assert!(moved.join("app/.adam/sandbox").is_dir());
+}
+
+#[test]
+fn harness_names_that_are_links_still_move_as_link_text() {
+    let source = tempfile::tempdir().expect("source");
+    let root = source.path();
+    fs::create_dir_all(root.join(".adam")).expect("dir");
+    symlink("../notes", root.join(".adam/sandbox")).expect("link");
+    symlink("../notes.db", root.join(".adam/adam.db")).expect("link");
+    let source = Workspace::open(root).expect("source capability");
+    let mut archive = Vec::new();
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export");
+    let target = tempfile::tempdir().expect("target");
+    let target_workspace = Workspace::open(target.path()).expect("target capability");
+    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    assert_eq!(
+        fs::read_link(target.path().join(".adam/sandbox")).expect("link"),
+        std::path::Path::new("../notes")
+    );
+    assert_eq!(
+        fs::read_link(target.path().join(".adam/adam.db")).expect("link"),
+        std::path::Path::new("../notes.db")
+    );
+}
