@@ -1,6 +1,6 @@
 # Individual Contributor License Agreement
 
-<!-- TODO(Max): confirm Hamster's full legal entity name and have counsel review this text before the first outside contribution is accepted. -->
+<!-- TODO(Max): have counsel review this text before the first outside contribution is accepted. -->
 
 This agreement is based on the Apache Software Foundation's Individual
 Contributor License Agreement v2.2, adapted so that Hamster may relicense
@@ -9,7 +9,7 @@ pull request to any Hamster repository; it then covers all your Contributions to
 Hamster's projects.
 
 Thank you for your interest in the OpenShell microVM driver ("the Project"), maintained by
-Hamster ("Hamster", "we" or "us"). This agreement documents the rights you grant
+Wheel Go Fast Ltd. ("Hamster", "we" or "us"). This agreement documents the rights you grant
 to us in your Contributions. It is for your protection as a Contributor as well
 as ours. It does not change your rights to use your own Contributions for any
 other purpose.
