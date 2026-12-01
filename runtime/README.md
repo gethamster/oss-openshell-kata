@@ -237,9 +237,11 @@ writing guest as an I/O error, like `error_if_no_space`; the pool stays
 writable and every existing mapping stays intact. The only damage is that the
 few blocks being provisioned at that moment stay allocated in the pool's space
 map; offline `thin_check` reports them as leaked and `thin_check --auto-repair`
-returns them. To keep that the exception, the lifecycle refuses a new guest
-unless the pool directory's filesystem has room for that guest's whole disk
-(256 GiB on `foundry-build`). A refusal fails the create with `thin pool host
+returns them. To keep that the exception, while the data file is sparse the
+lifecycle refuses a new guest unless the pool directory's filesystem keeps a
+fixed 20 GiB reserve free. Guest disks are thin, so a guest's nominal disk size
+is never required up front, and a fully allocated (preallocated) data file
+already holds all of its space, so it skips the floor. A refusal fails the create with `thin pool host
 filesystem has <n> bytes free, below the <floor>-byte admission floor` and logs
 the same warning, which is the signal to free host space or trim the pool. Running guests are not stopped by the floor.
 
