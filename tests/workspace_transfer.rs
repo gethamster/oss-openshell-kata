@@ -36,8 +36,9 @@ fn deterministic_archives_round_trip_files_modes_links_and_ignore_control_state(
     let target = tempfile::tempdir().expect("target");
     fs::write(target.path().join("stale"), b"old").expect("stale target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("idempotent replay");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink())
+        .expect("idempotent replay");
     let mut actual = Vec::new();
     workspace::export(&target_workspace, &mut actual, std::io::sink()).expect("re-export");
     assert_eq!(archive, actual);
@@ -82,7 +83,7 @@ fn invalid_archive_leaves_destination_intact_and_removes_staging() {
             .expect("archive");
         archive.finish().expect("finish");
         drop(archive);
-        assert!(workspace::import(&workspace, Cursor::new(bytes)).is_err());
+        assert!(workspace::import(&workspace, Cursor::new(bytes), std::io::sink()).is_err());
         assert_eq!(
             fs::read(target.path().join("keep")).expect("kept"),
             b"original"
@@ -133,7 +134,7 @@ fn sockets_and_fifos_are_skipped_and_logged() {
     );
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
     let moved = target.path();
     assert!(!moved.join("pipe").exists());
     assert!(!moved.join(".git/fsmonitor/ipc").exists());
@@ -185,7 +186,7 @@ fn absolute_links_to_image_paths_move_as_link_text() {
         .expect("export carries absolute links");
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
     for (name, link) in links {
         assert_eq!(
             fs::read_link(target.path().join(name)).expect("link"),
@@ -234,7 +235,7 @@ fn absolute_links_are_never_followed() {
     drop(builder);
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    assert!(workspace::import(&target_workspace, Cursor::new(bytes)).is_err());
+    assert!(workspace::import(&target_workspace, Cursor::new(bytes), std::io::sink()).is_err());
     assert!(!outside.path().join("planted").exists());
     assert_eq!(fs::read_dir(target.path()).expect("entries").count(), 0);
 }
@@ -261,7 +262,8 @@ fn long_paths_and_link_targets_move_intact() {
     workspace::export(&source, &mut archive, std::io::sink()).expect("export long paths");
     let destination = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(destination.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import long paths");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink())
+        .expect("import long paths");
     assert_eq!(
         fs::read(destination.path().join(&deep)).expect("long file"),
         b"contents"
@@ -304,7 +306,7 @@ fn rebuildable_build_output_is_left_out_of_the_move() {
     workspace::export(&source, &mut archive, std::io::sink()).expect("export");
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
     let moved = target.path();
     for gone in [
         ".cache",
@@ -367,7 +369,7 @@ fn harness_session_store_and_scratch_are_left_out_of_the_move() {
     }
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
     let moved = target.path();
     for gone in [
         ".adam/adam.db",
@@ -396,7 +398,7 @@ fn harness_names_that_are_links_still_move_as_link_text() {
     workspace::export(&source, &mut archive, std::io::sink()).expect("export");
     let target = tempfile::tempdir().expect("target");
     let target_workspace = Workspace::open(target.path()).expect("target capability");
-    workspace::import(&target_workspace, Cursor::new(&archive)).expect("import");
+    workspace::import(&target_workspace, Cursor::new(&archive), std::io::sink()).expect("import");
     assert_eq!(
         fs::read_link(target.path().join(".adam/sandbox")).expect("link"),
         std::path::Path::new("../notes")
@@ -404,5 +406,158 @@ fn harness_names_that_are_links_still_move_as_link_text() {
     assert_eq!(
         fs::read_link(target.path().join(".adam/adam.db")).expect("link"),
         std::path::Path::new("../notes.db")
+    );
+}
+
+/// Foundry, 1 Dec 2026: every copy into a new hosted workspace volume failed with
+/// "Operation not permitted": a fresh ext4 volume has a root-owned `lost+found`, and
+/// import chmodded it before removing it. Export leaves it out, import leaves the
+/// target's in place untouched and ignores one an archive carries.
+#[test]
+fn lost_and_found_is_never_exported_or_replaced() {
+    let source = tempfile::tempdir().expect("source");
+    fs::create_dir(source.path().join("lost+found")).expect("source lost+found");
+    fs::write(source.path().join("lost+found/#12"), b"recovered").expect("recovered");
+    fs::write(source.path().join("main.rs"), b"fn main() {}").expect("file");
+    let source = Workspace::open(source.path()).expect("source capability");
+    let mut archive = Vec::new();
+    workspace::export(&source, &mut archive, std::io::sink()).expect("export");
+    let names = tar::Archive::new(Cursor::new(&archive))
+        .entries()
+        .expect("entries")
+        .map(|entry| entry.expect("entry").path().expect("path").into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, [std::path::Path::new("main.rs")]);
+
+    // An archive from an older export may still carry one.
+    let mut carried = Vec::new();
+    let mut builder = tar::Builder::new(&mut carried);
+    for (name, kind, body) in [
+        ("lost+found", tar::EntryType::Directory, &b""[..]),
+        ("lost+found/#12", tar::EntryType::Regular, &b"old"[..]),
+        ("main.rs", tar::EntryType::Regular, &b"fn main() {}"[..]),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, name, body).expect("entry");
+    }
+    builder.finish().expect("finish");
+    drop(builder);
+
+    let target = tempfile::tempdir().expect("target");
+    let lost = target.path().join("lost+found");
+    fs::create_dir(&lost).expect("target lost+found");
+    fs::write(lost.join("#7"), b"fsck").expect("fsck file");
+    // A mode the helper could not change on a volume it does not own: any chmod shows.
+    fs::set_permissions(&lost, fs::Permissions::from_mode(0o2070)).expect("mode");
+    fs::write(target.path().join("stale"), b"old").expect("stale");
+    let target_workspace = Workspace::open(target.path()).expect("target capability");
+    for archive in [&archive, &carried] {
+        workspace::import(&target_workspace, Cursor::new(archive), std::io::sink())
+            .expect("import beside lost+found");
+        assert_eq!(
+            fs::symlink_metadata(&lost)
+                .expect("kept")
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2070
+        );
+    }
+    fs::set_permissions(&lost, fs::Permissions::from_mode(0o755)).expect("cleanup mode");
+    assert_eq!(fs::read(lost.join("#7")).expect("fsck file"), b"fsck");
+    assert!(!lost.join("#12").exists());
+    assert!(!target.path().join("stale").exists());
+    assert_eq!(
+        fs::read(target.path().join("main.rs")).expect("file"),
+        b"fn main() {}"
+    );
+}
+
+/// The live failure, as the guest runs it: the helper as uid 10001 against a volume
+/// whose `lost+found` is `drwxrws--- root:10001`, plus another root-owned directory.
+/// Needs root to set up the ownership (CI's container, or `docker run` locally);
+/// skipped otherwise.
+#[test]
+fn non_root_helper_imports_beside_root_owned_entries() {
+    use std::os::unix::{fs::chown, process::CommandExt};
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: needs root to create entries the helper does not own");
+        return;
+    }
+    const USER: u32 = 10001;
+    let base = tempfile::tempdir().expect("base");
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o755)).expect("base mode");
+    let sandbox = base.path().join("sandbox");
+    fs::create_dir(&sandbox).expect("sandbox");
+    chown(&sandbox, Some(USER), Some(USER)).expect("sandbox owner");
+    let lost = sandbox.join("lost+found");
+    fs::create_dir(&lost).expect("lost+found");
+    chown(&lost, Some(0), Some(USER)).expect("lost+found owner");
+    fs::set_permissions(&lost, fs::Permissions::from_mode(0o2770)).expect("lost+found mode");
+    let foreign = sandbox.join("foreign");
+    fs::create_dir(&foreign).expect("foreign");
+    fs::write(foreign.join("data"), b"root").expect("foreign data");
+    fs::write(sandbox.join("stale"), b"old").expect("stale");
+    chown(sandbox.join("stale"), Some(USER), Some(USER)).expect("stale owner");
+
+    let import = |archive: &[u8]| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kata-workspace"))
+            .arg("--root")
+            .arg(&sandbox)
+            .arg("import")
+            .uid(USER)
+            .gid(USER)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("helper");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), archive)
+            .expect("archive");
+        let output = child.wait_with_output().expect("helper exit");
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).expect("stderr"),
+        )
+    };
+    let archive_of = |name: &str| {
+        let source = tempfile::tempdir().expect("source");
+        fs::create_dir(source.path().join(name)).expect("dir");
+        fs::write(source.path().join(name).join("main.rs"), b"fn main() {}").expect("file");
+        let mut archive = Vec::new();
+        workspace::export(
+            &Workspace::open(source.path()).expect("source capability"),
+            &mut archive,
+            std::io::sink(),
+        )
+        .expect("export");
+        archive
+    };
+
+    let (ok, stderr) = import(&archive_of("app"));
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("left /sandbox/foreign in place: it belongs to uid 0"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("lost+found"), "{stderr}");
+    let kept = fs::symlink_metadata(&lost).expect("lost+found kept");
+    assert_eq!(kept.permissions().mode() & 0o7777, 0o2770);
+    assert_eq!(
+        fs::read(foreign.join("data")).expect("foreign kept"),
+        b"root"
+    );
+    assert!(!sandbox.join("stale").exists());
+    assert!(sandbox.join("app/main.rs").is_file());
+
+    // An archive entry the helper cannot put in place fails, naming its path.
+    let (ok, stderr) = import(&archive_of("foreign"));
+    assert!(!ok);
+    assert!(stderr.contains("/sandbox/foreign"), "{stderr}");
+    assert_eq!(
+        fs::read(foreign.join("data")).expect("foreign kept"),
+        b"root"
     );
 }
