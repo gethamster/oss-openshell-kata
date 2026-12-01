@@ -251,7 +251,7 @@ async fn execute_locked(
         ) {
             bail!("container absence could not be confirmed before creation");
         }
-        admit_host_storage(&node, settings, policy.resources.disk_mib).await?;
+        admit_host_storage(&node, settings).await?;
         let node_boot = node_boot_id(&node).await?;
         let deadline = policy
             .resources
