@@ -648,3 +648,189 @@ async fn recovery_retires_sandboxes_the_new_operator_profile_no_longer_admits() 
     fixture.close().await;
     Ok(())
 }
+
+/// A native configuration whose lifecycle logs every action and answers
+/// `adopt` (when `adopts`), `start` and `verify` with a route proving `nonce`.
+fn native_adoption(
+    fixture: &Fixture,
+    adopts: bool,
+    grace_secs: u64,
+) -> anyhow::Result<Arc<Config>> {
+    use openshell_kata::profile::VmPolicy;
+    let root = fixture.files.path();
+    let policy: VmPolicy = serde_json::from_value(
+        serde_json::json!({"version":1,"profile":"docker-vm","resources":{"vcpus":32,"memory_mib":131072,"disk_mib":262144,"lifetime_secs":3600},"filesystem":{"host_mounts":"deny","transfer_max_bytes":268435456,"transfer_max_entries":4096},"network":{"tcp_allow":[]}}),
+    )?;
+    let path = root.join("native-policy.json");
+    fs::write(&path, serde_json::to_vec(&policy)?)?;
+    let config = Arc::new(Config {
+        runtime_profile: RuntimeProfile::Local,
+        vm_policy: Some(path),
+        guest_network_cidr: None,
+        additional_guest_images: Vec::new(),
+        additional_guest_images_file: None,
+        recovery_dir: Some(root.join("native-registry")),
+        max_sandboxes: Some(4),
+        workspace_capacities: Vec::new(),
+        adoption_grace_secs: grace_secs,
+        ..(*fixture.runtime.config).clone()
+    });
+    let mut route: serde_json::Value = serde_json::from_slice(&fs::read(root.join("route.json"))?)?;
+    route["host"] = serde_json::json!("127.0.0.1");
+    route["port"] = serde_json::json!(2222);
+    route["enforcement"] = serde_json::json!({"sandbox_id":"fixture-id","policy_sha256":policy.digest()?,"nonce":"RUNTIME_NONCE","runtime":"kata-runtime-rs","hypervisor_pid":101,"resources":policy.resources,"storage_id":"private-block-snapshot","network_fence":"generation-proof","watchdog_pid":102,"expires_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()+3600});
+    fs::write(root.join("native-route.json"), serde_json::to_vec(&route)?)?;
+    let answers = if adopts {
+        "start|create|verify|update|adopt"
+    } else {
+        "start|create|verify|update"
+    };
+    let lifecycle = format!(
+        "#!/bin/sh\naction=$1\necho \"$action\" >> '{}'\nshift 2\nnonce=\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --proof-nonce ]; then nonce=$2; shift; fi; shift; done\ncase \"$action\" in\nstop) touch '{}'; printf '{{}}' ;;\ndelete) printf '{{}}' ;;\n{answers}) sed \"s/RUNTIME_NONCE/$nonce/g\" '{}' ;;\n*) exit 1 ;;\nesac\n",
+        root.join("lifecycle.log").display(),
+        root.join("native-stopped").display(),
+        root.join("native-route.json").display()
+    );
+    executable(&config.lifecycle, &lifecycle)?;
+    openshell_kata::recovery::Store::for_config(&config)?.save(
+        &openshell_kata::recovery::Retained::new(
+            fixture.intent()?,
+            INSTANCE.into(),
+            "old-generation".into(),
+        ),
+    )?;
+    Ok(config)
+}
+
+fn lifecycle_log(fixture: &Fixture) -> Vec<String> {
+    fs::read_to_string(fixture.files.path().join("lifecycle.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Foundry, 1 December 2026: an update restarted the adapter at 19:14:32 and
+/// its recovery stopped every running Docker sandbox. A guest that still
+/// proves its enforcement is now kept and re-attached by the fresh Start,
+/// without a stop or a reboot.
+#[tokio::test]
+async fn native_recovery_keeps_a_running_guest_and_a_fresh_start_reattaches_it()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new(vec!["fixture-main".into()]).await?;
+    let config = native_adoption(&fixture, true, 300)?;
+    let driver = Driver::new(config.clone())?;
+    driver.recover().await?;
+    assert!(
+        !fixture.files.path().join("native-stopped").exists(),
+        "a guest that proves its enforcement is not stopped"
+    );
+    assert_eq!(lifecycle_log(&fixture), ["adopt"]);
+    let record = driver
+        .get_sandbox(Request::new(c::GetSandboxRequest {
+            sandbox_id: "fixture-id".into(),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .sandbox
+        .expect("kept record");
+    assert!(record.spec.expect("spec").launch_authentication.is_empty());
+    assert!(
+        record
+            .status
+            .expect("status")
+            .conditions
+            .iter()
+            .any(|condition| condition.r#type == "Suspended" && condition.status == "True"),
+        "a kept guest still asks the gateway for a fresh Start"
+    );
+    let mut authentication: serde_json::Value = serde_json::from_slice(&fixture.authentication()?)?;
+    authentication["supervisor"]["gateway_token"] = serde_json::json!("fresh-start-credential");
+    driver
+        .start_sandbox(Request::new(c::StartSandboxRequest {
+            sandbox_id: "fixture-id".into(),
+            generation_id: "native-restart".into(),
+            launch_authentication: serde_json::to_vec(&authentication)?,
+            ..Default::default()
+        }))
+        .await?;
+    driver_ready(&driver).await?;
+    let log = lifecycle_log(&fixture);
+    assert_eq!(&log[..2], ["adopt", "adopt"], "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|action| action == "stop" || action == "start"),
+        "re-attaching neither stops nor reboots the guest: {log:?}"
+    );
+    assert!(
+        fixture
+            .state
+            .headers
+            .lock()
+            .expect("headers")
+            .iter()
+            .any(|header| header == "Bearer fresh-start-credential")
+    );
+    driver
+        .delete_sandbox(Request::new(c::DeleteSandboxRequest {
+            sandbox_id: "fixture-id".into(),
+            ..Default::default()
+        }))
+        .await?;
+    fixture.close().await;
+    Ok(())
+}
+
+/// A kept guest that no fresh Start re-attaches within the grace is stopped,
+/// as recovery stopped every guest before; a later Start boots it again.
+#[tokio::test]
+async fn a_kept_guest_no_start_reattaches_is_stopped_after_the_grace() -> anyhow::Result<()> {
+    let fixture = Fixture::new(vec!["fixture-main".into()]).await?;
+    let config = native_adoption(&fixture, true, 1)?;
+    let driver = Driver::new(config.clone())?;
+    driver.recover().await?;
+    assert!(!fixture.files.path().join("native-stopped").exists());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !fixture.files.path().join("native-stopped").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unadopted guest was not stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut authentication: serde_json::Value = serde_json::from_slice(&fixture.authentication()?)?;
+    authentication["supervisor"]["gateway_token"] = serde_json::json!("fresh-start-credential");
+    driver
+        .start_sandbox(Request::new(c::StartSandboxRequest {
+            sandbox_id: "fixture-id".into(),
+            generation_id: "native-restart".into(),
+            launch_authentication: serde_json::to_vec(&authentication)?,
+            ..Default::default()
+        }))
+        .await?;
+    driver_ready(&driver).await?;
+    let log = lifecycle_log(&fixture);
+    assert_eq!(&log[..4], ["adopt", "stop", "stop", "start"], "{log:?}");
+    driver
+        .delete_sandbox(Request::new(c::DeleteSandboxRequest {
+            sandbox_id: "fixture-id".into(),
+            ..Default::default()
+        }))
+        .await?;
+    fixture.close().await;
+    Ok(())
+}
+
+/// A guest that cannot prove its enforcement is stopped during recovery.
+#[tokio::test]
+async fn a_running_guest_that_cannot_be_adopted_is_stopped_at_recovery() -> anyhow::Result<()> {
+    let fixture = Fixture::new(vec!["fixture-main".into()]).await?;
+    let config = native_adoption(&fixture, false, 300)?;
+    let driver = Driver::new(config.clone())?;
+    driver.recover().await?;
+    assert!(fixture.files.path().join("native-stopped").exists());
+    assert_eq!(lifecycle_log(&fixture), ["adopt", "stop"]);
+    fixture.close().await;
+    Ok(())
+}

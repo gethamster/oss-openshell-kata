@@ -292,7 +292,7 @@ pub struct Runtime {
 /// and environment reads is fetched again before supervision fails.
 const PROVIDER_SNAPSHOT_ATTEMPTS: usize = 3;
 /// Bound on one revalidation round, so heartbeats keep flowing under host load.
-const REVALIDATION_DEADLINE: Duration = Duration::from_secs(20);
+pub const REVALIDATION_DEADLINE: Duration = Duration::from_secs(20);
 /// Cadence of full native runtime proofs while the effective policy is unchanged.
 pub const NATIVE_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 /// Longest a running guest may go without a successful proof before missed

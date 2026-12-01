@@ -25,6 +25,7 @@ fn local_prototype_mode_cannot_be_redirected_by_url_userinfo() {
         max_sandboxes: None,
         workspace_capacities: Vec::new(),
         resource_shapes: Vec::new(),
+        adoption_grace_secs: 300,
         resource_shape: Default::default(),
     };
     assert!(config.validate().is_ok());
@@ -120,6 +121,7 @@ fn hosted_operator_requires_an_explicit_private_guest_network() {
         max_sandboxes: None,
         workspace_capacities: Vec::new(),
         resource_shapes: Vec::new(),
+        adoption_grace_secs: 300,
         resource_shape: Default::default(),
     };
     assert!(config.validate().is_err(), "network cannot be implicit");

@@ -410,6 +410,48 @@ network access and terminate the whole VM. Stop/delete must not depend on a
 guest agent responding to a signal. Command cancellation and VM termination
 remain separate operations; detached Docker services may outlive one command.
 
+A restarted native adapter may keep a guest that is still running instead of
+stopping it, but only one that still proves its enforcement. The adapter's
+restart ends the host's SSH tunnel to every guest (it runs in the adapter's
+cgroup), so the lifecycle's `adopt` first reopens it and proves a command runs
+through it; a tunnel that cannot be reopened, or a guest that runs no command,
+fails adoption. It then ends the previous generation's command processes,
+narrows networking to deny-all as a restart does, and observes the guest's
+hypervisor process, private storage, network fence and pinned watchdog against
+a fresh nonce. Its lifetime deadline and watchdog are unchanged. The kept guest
+still reports Stopped with Ready false and keeps no credentials. A fresh
+authenticated Start adopts it again, repeating every step above, before the
+supervisor re-attaches and applies the gateway's policy through the ordinary
+update. Every later `verify` also proves a command runs through the tunnel and
+does not reopen one that died, so a guest that exec and relays cannot reach
+fails verification and is stopped; it is never Ready while unreachable. That
+proof is bounded at 10 seconds (5 seconds per attempt), well inside the
+supervisor's 20-second revalidation bound, and running out of time counts as a
+failed verification, never as host contention that the grace defers. A guest
+that fails either adoption is stopped (at recovery) or restarted (at Start) as
+before, and one that no Start re-attaches within `--adoption-grace-secs`
+(default 300) is stopped. The gateway does not start a kept guest by itself: on
+Foundry the lifecycle owner issues the fresh Start when it restarts the sandbox
+it sees Stopped, and without that Start the guest is stopped at the end of the
+grace.
+
+Ending the previous generation kills, as the sandbox user and from inside the
+guest, every process of that user in the guest's own PID namespace except the
+session doing the kill: the old main, its commands and anything they detached.
+It does not touch root-owned guest services (the guest init, sshd, the Docker
+daemon) or any process in a nested PID namespace, so Docker containers keep
+running whatever user they run as, including `--user 1000`, as detached Docker
+services may already outlive one command. A container sharing the guest's PID
+namespace (`--pid=host`) is treated as a guest process. The guest re-scans after
+the kill, and adoption fails, stopping the guest, when any target survives ten
+seconds, when a process cannot be placed in a namespace, or when the SSH session
+fails. This cleanup is hygiene, not a boundary against a hostile guest, which
+can lie about it like any other guest report; resource, network, storage and
+lifetime enforcement stay host-side. A generation run by a guest-resident holder
+must keep the holder's session (decision 4a160d5a); the cleanup spares any
+session it is given, and that keep-list ships with the holder client. No adapter
+starts such a holder yet.
+
 A host PID cgroup measures VMM threads, not guest processes. Version 1 makes no
 guest PID-count, guest syscall, selective execution, or guest-executable identity
 guarantee. A malicious guest can lie about its build result; successful command

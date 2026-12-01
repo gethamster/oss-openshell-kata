@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     tempfile::TempDir,
     StateDirectory,
     Settings,
@@ -132,4 +132,23 @@ async fn reboot_reconstruction_rejects_running_replaced_or_partially_present_obj
             "no network publication after failed boundary"
         );
     }
+}
+
+#[test]
+fn adoption_keeps_admitted_resources_and_filesystem_and_denies_network() {
+    let (_files, _state, _settings, _node, record, _document) = fixture();
+    let admitted = record.policy.clone();
+    assert!(restart_policy(&admitted, &admitted));
+    let mut larger = admitted.clone();
+    larger.resources.memory_mib *= 2;
+    assert!(
+        !restart_policy(&larger, &admitted),
+        "adoption cannot resize"
+    );
+    let open: VmPolicy = serde_json::from_value(json!({"version":1,"profile":"docker-vm","resources":admitted.resources,"filesystem":admitted.filesystem,"network":{"tcp_allow":[{"host":"203.0.113.7","port":443}]}})).expect("policy");
+    assert!(
+        !restart_policy(&open, &admitted),
+        "adoption cannot open the network before the gateway's policy"
+    );
+    assert_eq!("adopt".parse::<Action>().expect("adopt"), Action::Adopt);
 }

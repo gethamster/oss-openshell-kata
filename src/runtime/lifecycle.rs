@@ -1,4 +1,5 @@
 //! Native lifecycle transactions, bound to host observations and one creation nonce.
+mod adoption;
 mod boot;
 mod host_storage;
 use super::observation::{host_process, storage_device, verify_storage};
@@ -332,10 +333,7 @@ async fn execute_locked(
     }
     let record = match action {
         Action::Start => {
-            if policy.resources != record.policy.resources
-                || policy.filesystem != record.policy.filesystem
-                || !policy.network.is_deny_all()
-            {
+            if !restart_policy(&policy, &record.policy) {
                 bail!(
                     "restart requires the same resource/filesystem policy with deny-all networking"
                 );
@@ -354,10 +352,37 @@ async fn execute_locked(
             state.write(id, &updated)?;
             updated
         }
+        Action::Adopt => {
+            // As a restart: the admitted resources and filesystem, with
+            // networking narrowed to deny-all until the re-attached supervisor
+            // applies the gateway's current policy. The guest keeps running:
+            // the host tunnel is reopened, command execution proved and the
+            // previous generation ended, then `observe` proves its process,
+            // storage, fence and watchdog.
+            if !restart_policy(&policy, &record.policy) {
+                bail!(
+                    "adoption requires the same resource/filesystem policy with deny-all networking"
+                );
+            }
+            // The host tunnel ended with the previous adapter; without it the
+            // guest could pass every proof below and still run no command.
+            let guest = adoption::reach(&node, state, id, &record).await?;
+            let ended = adoption::end_previous_generation(&node, &guest).await?;
+            tracing::info!(sandbox = %id, %ended, "ended the previous generation's processes before adoption");
+            network::update(&node, &settings.node_binary, id, &policy, nonce).await?;
+            let adopted = Record { policy, ..record };
+            state.write(id, &adopted)?;
+            adopted
+        }
         Action::Verify => {
             if policy.digest()? != record.policy.digest()? {
                 bail!("policy digest changed without applying an update");
             }
+            // Exec and relays use the host tunnel, so a guest that cannot run a
+            // command through it is not Ready, whatever else it proves. A dead
+            // tunnel is not reopened here: it fails verification, and the guest
+            // is stopped, or kept again only through a fresh adoption.
+            adoption::prove_reachable(&node, &record).await?;
             record
         }
         _ => bail!("unsupported lifecycle transition"),
@@ -798,6 +823,15 @@ async fn observe(
     };
     evidence.validate(id, nonce, &record.policy)?;
     record.route.output(evidence)
+}
+
+/// Whether `policy` may restart or adopt a guest admitted under `admitted`:
+/// the same resources and filesystem, with networking denied until the
+/// supervisor applies the gateway's policy.
+fn restart_policy(policy: &VmPolicy, admitted: &VmPolicy) -> bool {
+    policy.resources == admitted.resources
+        && policy.filesystem == admitted.filesystem
+        && policy.network.is_deny_all()
 }
 
 async fn stop(

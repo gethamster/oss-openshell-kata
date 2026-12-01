@@ -14,6 +14,42 @@ use std::time::{Duration, Instant};
 const SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(20);
 const READINESS_DEADLINE: Duration = Duration::from_secs(180);
+/// How long one exec proof may take. Adoption allows a just-reopened tunnel
+/// time to come up. Verification must end well inside the supervisor's 20 s
+/// revalidation bound, so that a guest no command reaches fails it as a
+/// verified result instead of missing the bound, which counts as contention.
+#[derive(Clone, Copy)]
+pub struct ExecProofBudget {
+    total: Duration,
+    attempt: Duration,
+}
+/// Exec proof budgets in operation; tests run scaled copies.
+pub const ADOPTION_EXEC_PROOF: ExecProofBudget = ExecProofBudget {
+    total: Duration::from_secs(20),
+    attempt: Duration::from_secs(10),
+};
+pub const VERIFY_EXEC_PROOF: ExecProofBudget = ExecProofBudget {
+    total: Duration::from_secs(10),
+    attempt: Duration::from_secs(5),
+};
+impl ExecProofBudget {
+    /// The budget's longest possible run: its total plus one final attempt.
+    pub const fn bound(self) -> Duration {
+        self.total.saturating_add(self.attempt)
+    }
+    #[cfg(test)]
+    fn scaled(self) -> Self {
+        Self {
+            total: self.total.checked_div(10).unwrap_or(self.total),
+            attempt: self.attempt.checked_div(10).unwrap_or(self.attempt),
+        }
+    }
+    #[cfg(not(test))]
+    fn scaled(self) -> Self {
+        self
+    }
+}
+const EXEC_PROOF: &str = "printf exec-ok";
 const PING_COMMAND: &str = "curl --fail --silent --show-error --max-time 2 --unix-socket /var/run/docker.sock http://localhost/_ping";
 
 /// Generate a unique client identity and guest host key in one private state directory.
@@ -188,6 +224,40 @@ pub async fn wait_ready(node: &Node, guest: &Guest) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     bail!("guest SSH or Docker did not become ready within 180 seconds")
+}
+
+/// Prove a command runs in the guest through its host tunnel, as exec and
+/// relays need, within `budget`. Retries briefly for a tunnel that has just
+/// been reopened. A proof that runs out of time is a failure like any other:
+/// it never surfaces as a missed deadline.
+///
+/// # Errors
+/// Reports the last SSH failure when no command ran within the budget.
+pub async fn prove_exec(node: &Node, guest: &Guest, budget: ExecProofBudget) -> Result<()> {
+    let budget = budget.scaled();
+    let args = guest_arguments(guest, EXEC_PROOF)?;
+    let started = Instant::now();
+    loop {
+        let attempt = budget
+            .attempt
+            .min(budget.total.saturating_sub(started.elapsed()))
+            .max(Duration::from_millis(100));
+        let failure = match node.raw_command("ssh", &args, attempt).await {
+            Ok(output) if output.status.success() && output.stdout.trim_ascii() == b"exec-ok" => {
+                return Ok(());
+            }
+            Ok(output) => format!(
+                "{}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        if started.elapsed() >= budget.total {
+            bail!("no command ran in the guest through its host tunnel ({failure})");
+        }
+        tokio::time::sleep(Duration::from_secs(1).min(budget.attempt)).await;
+    }
 }
 
 fn node_ssh_config(node: &Node) -> Result<PathBuf> {

@@ -19,6 +19,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
+/// Delay before retrying the stop of a kept guest no Start re-attached.
+const ADOPTION_STOP_RETRY: Duration = Duration::from_secs(30);
+
 /// The local compute extension and its owned runtime generations.
 #[derive(Clone)]
 pub struct Driver {
@@ -63,6 +66,9 @@ struct Registry {
     active: BTreeMap<String, Arc<Runtime>>,
     retained: BTreeMap<String, Retained>,
     failed_cleanup: BTreeMap<String, PendingCleanup>,
+    // Native guests that kept running across an adapter restart and passed
+    // adoption; each waits for the gateway's fresh Start, or is stopped.
+    adopted: BTreeSet<String>,
     // Retained until this adapter exits so reconnecting watchers cannot miss
     // successful deletion. A new generation of the same ID replaces its tombstone.
     deleted: BTreeSet<String>,
@@ -187,7 +193,11 @@ impl Driver {
             })
             .transpose()
     }
-    /// Stop retained compute before exposing credential-free stopped records.
+    /// Adopt or stop retained compute before exposing credential-free stopped
+    /// records. A native guest still running with its broker, fence, storage and
+    /// watchdog proven is kept for the gateway's fresh Start; every other guest
+    /// is stopped, and a kept one that no Start re-attaches within the grace is
+    /// stopped then.
     pub async fn recover(&self) -> anyhow::Result<()> {
         let _guard = self.recovery_gate.write().await;
         let Some(store) = &self.recovery else {
@@ -208,10 +218,20 @@ impl Driver {
                 retired.push(id.to_string());
             }
         }
+        let mut adopted = Vec::new();
         for retained in &recovered.admitted {
             let id = SandboxId::parse(&retained.sandbox.id)?;
-            let config = self.config.retaining(&retained.sandbox);
-            let config = config.for_sandbox(&retained.sandbox);
+            let retaining = self.config.retaining(&retained.sandbox);
+            let config = retaining.for_sandbox(&retained.sandbox);
+            if self
+                .adopt(&retaining, &config, &retained.sandbox, &id)
+                .await
+                .is_some()
+            {
+                tracing::info!(sandbox=%id, "kept running guest for the gateway's fresh Start");
+                adopted.push(id.to_string());
+                continue;
+            }
             guest::lifecycle(&config, "stop", &id).await?;
         }
         let mut registry = self.registry.write().await;
@@ -222,7 +242,97 @@ impl Driver {
         }
         // Reported as deleted so the lifecycle owner re-places them.
         registry.deleted.extend(retired);
+        registry.adopted.extend(adopted.iter().cloned());
+        drop(registry);
+        let grace = Duration::from_secs(self.config.adoption_grace_secs);
+        for id in adopted {
+            self.expire_adoption_later(id, grace);
+        }
         Ok(())
+    }
+    /// Re-attach to a native guest that kept running across an adapter restart:
+    /// the lifecycle ends what the previous generation left, narrows networking
+    /// to deny-all as a restart does, and proves the guest's process, storage,
+    /// network fence and watchdog against a fresh nonce. `None` when it cannot be
+    /// adopted; the caller then stops or restarts it.
+    async fn adopt(
+        &self,
+        retaining: &Config,
+        config: &Config,
+        sandbox: &c::DriverSandbox,
+        id: &SandboxId,
+    ) -> Option<guest::Guest> {
+        if self.config.runtime_profile != RuntimeProfile::Local
+            || self.config.hosted_network_config.is_some()
+        {
+            return None;
+        }
+        let policy = match self.policy_for(retaining, sandbox) {
+            Ok(Some(policy)) => crate::profile::VmPolicy {
+                network: crate::network::NetworkPolicy::default(),
+                ..policy
+            },
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(sandbox=%id, error=%format!("{error:#}"), "retained sandbox policy unavailable for adoption");
+                return None;
+            }
+        };
+        let nonce = uuid::Uuid::new_v4().to_string();
+        match guest::lifecycle_for_policy(
+            config,
+            "adopt",
+            id,
+            Some(&sandbox.workspace),
+            Some(&policy),
+            Some(&nonce),
+        )
+        .await
+        {
+            Ok(guest) => guest,
+            Err(error) => {
+                tracing::warn!(sandbox=%id, error=%format!("{error:#}"), "running guest could not be adopted");
+                None
+            }
+        }
+    }
+    /// Stop a kept guest that no fresh Start re-attached within the grace, as
+    /// recovery stopped every guest before adoption.
+    fn expire_adoption_later(&self, id: String, delay: Duration) {
+        let driver = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            driver.expire_adoption(&id).await;
+        });
+    }
+    async fn expire_adoption(&self, id: &str) {
+        let Ok(sandbox) = SandboxId::parse(id) else {
+            return;
+        };
+        let _recovery = self.recovery_gate.read().await;
+        let Ok(_guard) = self.lifecycle.lock(id).await else {
+            tracing::error!(sandbox=%id, "adoption expiry could not lock the sandbox");
+            return;
+        };
+        let config = {
+            let mut registry = self.registry.write().await;
+            if !registry.adopted.remove(id) {
+                return;
+            }
+            let Some(retained) = registry.retained.get(id) else {
+                return;
+            };
+            self.config
+                .retaining(&retained.sandbox)
+                .for_sandbox(&retained.sandbox)
+        };
+        tracing::warn!(sandbox=%id, "no fresh Start re-attached the kept guest; stopping it");
+        if let Err(error) = guest::lifecycle(&config, "stop", &sandbox).await {
+            // Still kept: a fresh Start re-verifies it before re-attaching.
+            tracing::error!(sandbox=%id, error=%format!("{error:#}"), "stopping an unadopted guest failed; retrying");
+            self.registry.write().await.adopted.insert(id.to_owned());
+            self.expire_adoption_later(id.to_owned(), ADOPTION_STOP_RETRY);
+        }
     }
     /// Delete one retained sandbox the operator profile no longer admits: guest,
     /// network fence, snapshot and recovery record. A failed cleanup keeps the
