@@ -29,3 +29,64 @@ fn operator_storage_class_is_required_before_any_kubernetes_mutation() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Run the launcher's workspace grant lookup against a fake `kubectl` that
+/// prints `namespace` for the namespace read, or fails when it is `None`.
+fn workspace_origin(namespace: Option<serde_json::Value>) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("private fixture");
+    let kubectl = root.path().join("kubectl");
+    let body = match namespace {
+        Some(value) => format!("printf '%s\\n' '{value}'\n"),
+        None => "echo 'Unable to connect to the server: i/o timeout' >&2\nexit 1\n".into(),
+    };
+    std::fs::write(&kubectl, format!("#!/bin/sh\n{body}")).expect("fake kubectl");
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700))
+        .expect("fake kubectl mode");
+    Command::new(env!("CARGO_BIN_EXE_kata-kubernetes"))
+        .args(["workspace-origin", "tenant-a"])
+        .env_clear()
+        .env("PATH", root.path())
+        .output()
+        .expect("launcher subprocess")
+}
+
+fn tenant_namespace(origin: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"metadata":{
+        "labels":{"platform.tryhamster.dev/tenant":"tenant-a","platform.tryhamster.dev/role":"sandbox"},
+        "annotations":{"openshell-kata.io/workspace-origin":origin}
+    }})
+}
+
+#[test]
+fn a_malformed_workspace_origin_is_answered_as_a_completed_refusal() {
+    for malformed in [
+        serde_json::json!("team-a.example.com"),
+        serde_json::json!("10.0.0.1:443"),
+        serde_json::json!(443),
+    ] {
+        let output = workspace_origin(Some(tenant_namespace(malformed.clone())));
+        assert!(output.status.success(), "{malformed}: {output:?}");
+        let answer: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("launcher answer");
+        assert!(answer["origin"].is_null(), "{answer}");
+        assert!(answer["refusal"].is_string(), "{answer}");
+    }
+    let granted = workspace_origin(Some(tenant_namespace(serde_json::json!(
+        "team-a.example.com:443"
+    ))));
+    assert!(granted.status.success(), "{granted:?}");
+    let answer: serde_json::Value =
+        serde_json::from_slice(&granted.stdout).expect("launcher answer");
+    assert_eq!(
+        answer,
+        serde_json::json!({"origin":{"host":"team-a.example.com","port":443}})
+    );
+}
+
+#[test]
+fn a_failed_namespace_read_is_a_failed_lookup_not_a_refusal() {
+    let output = workspace_origin(None);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}

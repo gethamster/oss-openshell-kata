@@ -89,8 +89,13 @@ pub async fn run() -> Result<()> {
         let namespace = policy::namespace(&arguments.sandbox)?;
         let observed = client.required("namespace", Some(&namespace), None).await?;
         policy::check_namespace(&observed, &arguments.sandbox)?;
-        let origin = crate::network::workspace_origin_of(&observed)?;
-        println!("{}", serde_json::json!({ "origin": origin }));
+        // A malformed grant is a completed refusal, not a failed lookup: the
+        // adapter keeps today's handling for it instead of blocking recovery.
+        let answer = match crate::network::workspace_origin_of(&observed) {
+            Ok(origin) => serde_json::json!({ "origin": origin }),
+            Err(error) => serde_json::json!({ "origin": null, "refusal": format!("{error:#}") }),
+        };
+        println!("{answer}");
         return Ok(());
     }
     if matches!(

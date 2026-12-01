@@ -238,6 +238,15 @@ node guard recomputes it from its own read of the source namespace, so neither
 the adapter nor the controller can add or change it. The broker configuration
 and its digest are unchanged without a grant.
 
+A lookup that fails, times out or answers unreadably is not a refusal. Admission
+of new work fails closed, and recovery fails before it deletes anything: every
+retained record and its workspace storage are kept, and the next adapter start
+checks again. An operator policy file that cannot be read at recovery is handled
+the same way. A malformed annotation is a completed refusal. The launcher
+answers it with `{"origin":null,"refusal":"<reason>"}`, and recovery retires
+that sandbox like any other rejected one, so one bad annotation never holds the
+rest of the adapter.
+
 Every authorization uses a fresh admitted gateway snapshot and a private broker
 control operation bound to the source namespace UID, sandbox, launch nonce,
 original expiry, broker process epoch and expected generation. A lease lasts at
