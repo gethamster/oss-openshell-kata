@@ -332,10 +332,7 @@ async fn execute_locked(
     }
     let record = match action {
         Action::Start => {
-            if policy.resources != record.policy.resources
-                || policy.filesystem != record.policy.filesystem
-                || !policy.network.is_deny_all()
-            {
+            if !restart_policy(&policy, &record.policy) {
                 bail!(
                     "restart requires the same resource/filesystem policy with deny-all networking"
                 );
@@ -353,6 +350,22 @@ async fn execute_locked(
             let updated = Record { policy, ..record };
             state.write(id, &updated)?;
             updated
+        }
+        Action::Adopt => {
+            // As a restart: the admitted resources and filesystem, with
+            // networking narrowed to deny-all until the re-attached supervisor
+            // applies the gateway's current policy. The guest keeps running;
+            // `observe` then proves its process, storage, fence and watchdog.
+            if !restart_policy(&policy, &record.policy) {
+                bail!(
+                    "adoption requires the same resource/filesystem policy with deny-all networking"
+                );
+            }
+            end_previous_generation(&node, &record).await;
+            network::update(&node, &settings.node_binary, id, &policy, nonce).await?;
+            let adopted = Record { policy, ..record };
+            state.write(id, &adopted)?;
+            adopted
         }
         Action::Verify => {
             if policy.digest()? != record.policy.digest()? {
@@ -798,6 +811,35 @@ async fn observe(
     };
     evidence.validate(id, nonce, &record.policy)?;
     record.route.output(evidence)
+}
+
+/// Whether `policy` may restart or adopt a guest admitted under `admitted`:
+/// the same resources and filesystem, with networking denied until the
+/// supervisor applies the gateway's policy.
+fn restart_policy(policy: &VmPolicy, admitted: &VmPolicy) -> bool {
+    policy.resources == admitted.resources
+        && policy.filesystem == admitted.filesystem
+        && policy.network.is_deny_all()
+}
+
+/// End every process the previous generation left under the sandbox user. Its
+/// main process belonged to an adapter session that is gone, but commands the
+/// guest helper detached (`setsid`, subreaper) outlive it and would run beside
+/// the next generation's main. `kill -1` spares only the calling shell and the
+/// guest init; the session it runs in ends with the rest, so its status is not
+/// evidence. Root-owned guest services, such as a Docker daemon, keep running.
+async fn end_previous_generation(node: &Node, record: &Record) {
+    let guest = record.route.guest(None);
+    let ended = match transport::guest_arguments(&guest, "exec /bin/sh -c 'kill -KILL -1'") {
+        Ok(arguments) => node
+            .raw_command("ssh", &arguments, Duration::from_secs(10))
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = ended {
+        tracing::warn!(sandbox = %record.route.sandbox_id, error = %format!("{error:#}"), "previous generation's processes could not be ended before adoption");
+    }
 }
 
 async fn stop(

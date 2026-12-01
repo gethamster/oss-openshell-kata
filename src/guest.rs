@@ -385,6 +385,9 @@ pub async fn lifecycle_for_network(
     let timeout = Duration::from_secs(match (config.runtime_profile, action) {
         (RuntimeProfile::Kubernetes, "create" | "start" | "stop" | "delete" | "abort") => 660,
         (_, "create" | "start") => 600,
+        // Ending the previous generation's processes, a network update and a
+        // full observation, each bounded on its own.
+        (_, "adopt") => 90,
         _ => 30,
     });
     // The deadline bounds execution only; waiting for a slot is not charged to it.
@@ -416,7 +419,7 @@ pub async fn lifecycle_for_network(
     }
     if matches!(action, "create" | "start")
         || (config.runtime_profile == RuntimeProfile::Local
-            && matches!(action, "verify" | "update"))
+            && matches!(action, "verify" | "update" | "adopt"))
     {
         let guest: Guest =
             serde_json::from_slice(&output.stdout).context("decoding guest lifecycle metadata")?;

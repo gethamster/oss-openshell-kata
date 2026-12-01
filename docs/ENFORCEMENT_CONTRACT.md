@@ -410,6 +410,18 @@ network access and terminate the whole VM. Stop/delete must not depend on a
 guest agent responding to a signal. Command cancellation and VM termination
 remain separate operations; detached Docker services may outlive one command.
 
+A restarted native adapter may keep a guest that is still running instead of
+stopping it, but only one that still proves its enforcement: the lifecycle's
+`adopt` ends every process the previous generation left under the sandbox
+user, narrows networking to deny-all as a restart does, and observes the
+guest's hypervisor process, private storage, network fence and pinned watchdog
+against a fresh nonce. Its lifetime deadline and watchdog are unchanged. The
+kept guest still reports Stopped with Ready false and keeps no credentials. A
+fresh authenticated Start adopts it again before the supervisor re-attaches and
+applies the gateway's policy through the ordinary update; a guest that fails
+either adoption is stopped or restarted as before, and one no Start re-attaches
+within `--adoption-grace-secs` (default 300) is stopped.
+
 A host PID cgroup measures VMM threads, not guest processes. Version 1 makes no
 guest PID-count, guest syscall, selective execution, or guest-executable identity
 guarantee. A malicious guest can lie about its build result; successful command

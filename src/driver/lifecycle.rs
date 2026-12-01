@@ -202,22 +202,39 @@ impl Driver {
         let network = self
             .hosted_network_for(&retaining, &retained.sandbox)
             .map_err(internal)?;
+        // A guest recovery kept running is re-attached when it still proves
+        // its enforcement; otherwise it restarts as any retained sandbox does.
+        let kept = old.is_none() && self.registry.write().await.adopted.remove(id.as_str());
         let result = async {
-            guest::lifecycle(&self.config, "stop", &id)
-                .await
-                .map_err(internal)?;
-            let guest = guest::lifecycle_for_network(
-                &config,
-                "start",
-                &id,
-                Some(&retained.sandbox.workspace),
-                policy.as_ref(),
-                Some(&nonce),
-                network.as_ref(),
-            )
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| Status::internal("missing guest route"))?;
+            let adopted = if kept {
+                self.adopt(&retaining, &config, &retained.sandbox, &id)
+                    .await
+            } else {
+                None
+            };
+            let guest = match adopted {
+                Some(guest) => {
+                    tracing::info!(sandbox=%id, "re-attached the guest that kept running");
+                    guest
+                }
+                None => {
+                    guest::lifecycle(&self.config, "stop", &id)
+                        .await
+                        .map_err(internal)?;
+                    guest::lifecycle_for_network(
+                        &config,
+                        "start",
+                        &id,
+                        Some(&retained.sandbox.workspace),
+                        policy.as_ref(),
+                        Some(&nonce),
+                        network.as_ref(),
+                    )
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| Status::internal("missing guest route"))?
+                }
+            };
             let runtime = Runtime::new_with_policy(
                 retained.sandbox,
                 config.clone(),
@@ -273,6 +290,7 @@ impl Driver {
         if !exists {
             return Err(Status::not_found("sandbox not found"));
         }
+        self.registry.write().await.adopted.remove(id.as_str());
         if let Some(runtime) = &runtime {
             runtime.phase.send_replace(Phase::Stopping);
             runtime.close().await;
@@ -304,6 +322,7 @@ impl Driver {
                 registry.retained.contains_key(&id),
             )
         };
+        self.registry.write().await.adopted.remove(&id);
         if let Some(runtime) = &record {
             runtime.phase.send_replace(Phase::Deleting);
             runtime.close().await;

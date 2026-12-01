@@ -121,6 +121,10 @@ pub struct Config {
     /// 19-GiB shape.
     #[arg(long = "resource-shape", value_parser = crate::resource_shape::ResourceShape::parse)]
     pub resource_shapes: Vec<crate::resource_shape::ResourceShape>,
+    /// How long a native guest that kept running across an adapter restart waits
+    /// for the gateway's fresh Start before it is stopped, as recovery did before.
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub adoption_grace_secs: u64,
     /// The shape `for_sandbox` selected for one sandbox; never a command-line input.
     #[arg(skip)]
     pub resource_shape: crate::resource_shape::ResourceShape,

@@ -334,6 +334,7 @@ fn operator_image_allowlist_admits_only_pinned_templates_under_one_vm_profile() 
         max_sandboxes: None,
         workspace_capacities: Vec::new(),
         resource_shapes: Vec::new(),
+        adoption_grace_secs: 300,
         resource_shape: Default::default(),
     };
     assert_eq!(
@@ -433,6 +434,7 @@ fn images_file_widens_admission_and_fails_closed_when_untrusted() -> anyhow::Res
         max_sandboxes: None,
         workspace_capacities: Vec::new(),
         resource_shapes: Vec::new(),
+        adoption_grace_secs: 300,
         resource_shape: Default::default(),
     };
     let rejects = |config: &Config| {

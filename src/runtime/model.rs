@@ -39,6 +39,8 @@ pub enum Action {
     Verify,
     Update,
     Abort,
+    /// Re-attach to a guest that kept running across an adapter restart.
+    Adopt,
 }
 impl FromStr for Action {
     type Err = anyhow::Error;
@@ -51,6 +53,7 @@ impl FromStr for Action {
             "verify" => Self::Verify,
             "update" => Self::Update,
             "abort" => Self::Abort,
+            "adopt" => Self::Adopt,
             _ => bail!("unsupported lifecycle action"),
         })
     }

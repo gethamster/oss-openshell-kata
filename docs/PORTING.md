@@ -56,7 +56,9 @@ profile; callers cannot choose arbitrary images or resources. Provider
 credentials and unsupported inspection requests remain rejected.
 
 The local profile keeps its adapter registry in memory and requires explicit
-guest cleanup/recreation after process restart. The Kubernetes profile has a
+guest cleanup/recreation after process restart. With a recovery registry, a
+native restart keeps guests that still prove their enforcement and re-attaches
+them on fresh Start (see `ENFORCEMENT_CONTRACT.md`). The Kubernetes profile has a
 bounded credential-free recovery registry: restart stops retained guests and
 requires fresh authenticated Start and proof before Ready. See `HOSTED.md`.
 The canonical main command is noninteractive;
