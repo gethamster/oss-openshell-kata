@@ -855,4 +855,125 @@ exit 7"#,
             b"null\n"
         );
     }
+
+    fn controller(root: &Path, id: &str) -> rustix::process::Pid {
+        let record_path = root.join(format!(".system-processes/{id}.json"));
+        wait_for(&record_path);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).expect("record")).expect("JSON");
+        let pid = record["pid"].as_u64().expect("controller PID");
+        rustix::process::Pid::from_raw(i32::try_from(pid).expect("PID range"))
+            .expect("controller PID")
+    }
+
+    fn cancel_in_background(root: &Path, id: &str) -> Child {
+        helper(root)
+            .args(["kill", id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cancel")
+    }
+
+    /// Foundry, 1 December 2026: an out-of-memory size step-up quiesced a
+    /// thread sandbox whose coding session runs beneath the boot command, both
+    /// through this helper. The boot command's controller stopped its whole
+    /// subtree, the coding session's controller with it, before that
+    /// controller acknowledged, and the cancel of the coding session failed
+    /// after 12 s with "workspace cancellation was not acknowledged".
+    #[test]
+    fn cancel_of_a_nested_command_completes_when_its_outer_command_stops_it() {
+        let root = tempfile::tempdir().expect("workspace");
+        let outer = Uuid::new_v4().to_string();
+        let inner = Uuid::new_v4().to_string();
+        let inner_command = serde_json::to_string(&["sleep", "60"]).expect("argv");
+        let child = spawn(
+            root.path(),
+            &outer,
+            &[
+                "sh",
+                "-c",
+                "\"$1\" --root \"$2\" run \"$3\" \"$4\"",
+                "sh",
+                env!("CARGO_BIN_EXE_kata-workspace"),
+                root.path().to_str().expect("path"),
+                &inner,
+                &inner_command,
+            ],
+        );
+        let nested = controller(root.path(), &inner);
+        // The nested controller loses the race: it cannot answer before the
+        // outer controller stops it.
+        rustix::process::kill_process(nested, rustix::process::Signal::STOP)
+            .expect("hold nested controller");
+        let started = Instant::now();
+        let cancel = cancel_in_background(root.path(), &inner);
+        thread::sleep(Duration::from_millis(200));
+        // Quiescence stops the outer command exactly as this cancel does.
+        let stop = helper(root.path())
+            .args(["kill", &outer])
+            .output()
+            .expect("stop outer command");
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        let cancel = cancel.wait_with_output().expect("nested cancel");
+        assert!(
+            cancel.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancel.stderr)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancel waited for an answer that could not come: {:?}",
+            started.elapsed()
+        );
+        let records = root.path().join(".system-processes");
+        for suffix in ["cancel.json", "cancel-ack.json"] {
+            assert!(!records.join(format!("{inner}.{suffix}")).exists());
+        }
+        let output = child.wait_with_output().expect("outer run");
+        assert_eq!(output.status.code(), Some(137));
+    }
+
+    /// A controller that exits unanswered does not by itself prove its command
+    /// stopped: while any process of the command remains, the cancel fails.
+    #[test]
+    fn cancel_still_fails_while_a_process_of_its_command_survives_the_controller() {
+        let root = tempfile::tempdir().expect("workspace");
+        let id = Uuid::new_v4().to_string();
+        let marker = root.path().join("survivor");
+        let mut child = spawn(
+            root.path(),
+            &id,
+            &[
+                "sh",
+                "-c",
+                "sleep 60 & printf '%s' \"$!\" > \"$1\"; wait",
+                "sh",
+                marker.to_str().expect("path"),
+            ],
+        );
+        let pid = controller(root.path(), &id);
+        wait_for(&marker);
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP).expect("hold controller");
+        let cancel = cancel_in_background(root.path(), &id);
+        thread::sleep(Duration::from_millis(200));
+        // Only the controller ends; its command and descendant survive it.
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+            .expect("end controller alone");
+        let cancel = cancel.wait_with_output().expect("cancel");
+        assert!(!cancel.status.success());
+        assert!(
+            String::from_utf8_lossy(&cancel.stderr).contains("not acknowledged"),
+            "{}",
+            String::from_utf8_lossy(&cancel.stderr)
+        );
+        rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
+            .expect("stop survivors");
+        child.kill().ok();
+        child.wait().expect("reap launch parent");
+    }
 }
