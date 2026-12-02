@@ -1,8 +1,8 @@
 # oss-openshell-kata
 
-Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md)
-from [oss-delivery](https://github.com/gethamster/oss-delivery), pinned at
-`d1028c95456a1dffc593bd9470d68931349b14af` in [.agents/oss-delivery/lock.json](.agents/oss-delivery/lock.json).
+Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md),
+copied here from the team's private oss-delivery repository at the revision in
+[lock.json](.agents/oss-delivery/lock.json).
 The complete pack is available locally in `.agents/skills/`; `.claude/skills/`
 contains regular-file entrypoints to the same instructions.
 
@@ -19,7 +19,7 @@ These notes and nested contributor files add repository facts and affected
 commands, not extra process gates. Product authorization and data boundaries
 remain part of correct behavior. Runtime-agent instructions describe agents
 running inside the product and do not override this contributor workflow.
-Update shared guidance in oss-delivery, then sync the pinned copy; do not fork
+Maintainers update shared guidance in oss-delivery, then sync the pinned copy; do not fork
 its managed files locally.
 
 ## Repository scope
@@ -37,8 +37,8 @@ Do not commit private runtime artifacts, keys, guest data, or local VM state.
 
 ## Relevant checks and delivery
 
-[CI](.github/workflows/ci.yml) defines Rust, protocol-checksum, and hosted-fence
-checks. Use focused local checks for the affected code and reuse valid CI results.
+[CONTRIBUTING.md](CONTRIBUTING.md#checks) lists the Rust checks. Use focused local
+checks for the affected code and reuse valid CI results.
 A changed enforcement boundary needs a smoke/eval of that boundary in the target
 profile; it does not require requalifying every platform for an unrelated fix.
 Guidance-only changes need content/link checks, not a new VM or binary release.
