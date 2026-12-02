@@ -258,7 +258,10 @@ async fn start(
             if name == "adapter" {
                 for attempt in 0..100 {
                     if child.try_wait()?.is_some() {
-                        bail!("adapter exited; inspect evidence/adapter.log");
+                        bail!(
+                            "adapter exited; inspect {}",
+                            local.evidence.join("adapter.log").display()
+                        );
                     }
                     if UnixStream::connect(local.state.join("driver.sock")).is_ok() {
                         break;
@@ -285,7 +288,10 @@ async fn start(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        bail!("gateway did not become ready; inspect evidence/gateway.log")
+        bail!(
+            "gateway did not become ready; inspect {}",
+            local.evidence.join("gateway.log").display()
+        )
     }
     .await;
     if outcome.is_err() {
