@@ -4,7 +4,7 @@ The dedicated `openshell-kata-enforcement` Lima node ran the official Kata 4.3.1
 
 The configuration uses `virtio-blk-mmio` for the VM and container block devices and `shared_fs = "none"`. A guest reported kernel 6.18.56. Its writable `/` was `/dev/vdb` on a devmapper snapshot with exactly 2,147,483,648 bytes. The agent image `/dev/vda` was 268,435,456 bytes and remained read-only. Guest root attempted to clear its read-only flag and write back an unchanged byte; the write failed with `Operation not permitted` and the device still reported read-only. The guest mount table contained no 9p or virtiofs mounts. The generated OCI spec had no host bind mounts or host device entries.
 
-Docker 29.9.2 built an image from scratch, ran it, and ran a Compose service inside this guest. `runtime-rust-docker-proof.log` records `RUST_KATA_DOCKER_RUN_OK`, `RUST_KATA_COMPOSE_OK`, and `RUST_KATA_PROOF_COMPLETE`. This was an offline workload with no external network; network-policy qualification belongs to the integration suite.
+Docker 29.9.2 built an image from scratch, ran it, and ran a Compose service inside this guest. The proof log recorded `RUST_KATA_DOCKER_RUN_OK`, `RUST_KATA_COMPOSE_OK`, and `RUST_KATA_PROOF_COMPLETE`. This was an offline workload with no external network; network-policy qualification belongs to the integration suite.
 
 `ctr containers info ID` exposes the exact `SnapshotKey` and `Snapshotter`. `ctr snapshots --snapshotter devmapper mounts /not-mounted KEY` prints the backing-device mount command without executing it. `blockdev --getsize64 DEVICE` provided the host-side cap measurement. Do not use `--temp`, which would mount the filesystem.
 

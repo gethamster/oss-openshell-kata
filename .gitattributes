@@ -1,3 +1,2 @@
-# Preserve vendored source and captured diagnostic bytes without whitespace lint.
+# Preserve vendored source without whitespace lint.
 proto/** -whitespace
-evidence/** -whitespace

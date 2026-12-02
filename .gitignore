@@ -1,7 +1,7 @@
 /target/
 /.local/
 /runtime/.cache/
-/evidence/private/
+/evidence/
 *.sock
 *.pid
 *.pem

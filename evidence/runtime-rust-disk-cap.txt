@@ -1,3 +1,0 @@
-Filesystem      1B-blocks      Used  Available Use% Mounted on
-/dev/vdb       2040373248 335527936 1580695552  18% /
-ctr: rpc error: code = Unknown desc = ttrpc: closed

@@ -4,8 +4,7 @@
   "scope": "Local docker-vm profile; not production, hosted, cross-cloud, or all-OS qualification",
   "source": {
     "sha256": "85417cf764264a4efc6cd89304ae397573a8b20584950d4bc2114a38c8784c96",
-    "algorithm": "SHA256 of sorted UTF-8 path + NUL + file SHA256 + newline entries",
-    "manifest": "enforcement-source-manifest.json"
+    "algorithm": "SHA256 of sorted UTF-8 path + NUL + file SHA256 + newline entries"
   },
   "platform": {
     "host": "macOS Apple Silicon aarch64; nested virtualization",
@@ -32,21 +31,10 @@
     "fresh_official_cli": "pass: four 16 MiB uploads, five matching downloads, executable mode, concurrent commands, Dockerfile RUN, two Compose services, preview HTTP 200, stop/start, fresh random marker persistence, deletion",
     "guest_root_network": "21 checks passed including direct IPv4/IPv6/UDP/DNS/metadata/sibling denial, spoofing, guest firewall replacement, broker allow/deny, private DNS and active stream revocation",
     "storage_resources": "private 2 GiB block root; no shared filesystem or host bind mounts; agent device read-only; block zeroing and disk end enforced; host CPU/memory/swap/oom controls observed",
-    "independent_lifetime": "90-second lease, creator exited, watchdog terminated VM at original deadline, restart rejected",
-    "security_review": "Independent read-only review: no critical/high findings in final cleanup, restart, lifecycle and boundary delta"
+    "independent_lifetime": "90-second lease, creator exited, watchdog terminated VM at original deadline, restart rejected"
   },
   "evidence": {
-    "cli": "enforcement-cli/",
-    "network": "enforcement-kata-root-v1.log",
-    "network_rules": [
-      "enforcement-fence-inet.json",
-      "enforcement-fence-netdev.json"
-    ],
-    "runtime": "runtime-rust-summary.md",
-    "lifetime": "enforcement-lifetime.json",
-    "tests": "enforcement-tests.log",
-    "coverage": "enforcement-coverage.txt",
-    "audit": "enforcement-audit.json"
+    "runtime": "runtime-rust-summary.md"
   },
   "unsupported": [
     "Selective native guest filesystem/process/executable identity enforcement against guest root",
@@ -54,10 +42,5 @@
     "Production crash recovery, multi-tenant load/exhaustion and launcher-replacement matrix",
     "Windows, native Linux launcher, x86, hosted and cross-cloud qualification",
     "Production PTY/JWT-refresh/reconnect and durable backup support"
-  ],
-  "delivery": {
-    "git_remote": null,
-    "publication": "blocked: no repository remote or release target configured",
-    "cleanup": "Task-owned services, guest resources, VM and instrumented cache removed after reports; private local credentials preserved"
-  }
+  ]
 }
