@@ -14,7 +14,10 @@ Licensed under the Apache License, Version 2.0 (see LICENSE-UPSTREAM).
   proto/SHA256SUMS).
 - Files that keep an NVIDIA copyright header were derived from OpenShell and
   modified by Hamster. The Git history records each change and its author.
-- Rust skills under .agents/skills: MIT License; see each skill's LICENSE.
+- shadcn/ui component references (.agents/skills/interface-design/assets/studio).
+  MIT License; see src/styles/shadcn-LICENSE.md there.
+- Rust guidance skills under .agents/skills (rust-port, rust-best-practices,
+  rust-review). MIT License; see each skill's LICENSE.
 
 Everything else is Copyright 2026 Wheel Go Fast, Inc.
 (Hamster) and licensed under the Apache
