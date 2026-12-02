@@ -278,7 +278,11 @@ impl Mediation {
         if response.readiness_reason != 0 {
             bail!("gateway withheld provider credentials");
         }
-        if !response.dynamic_credentials.is_empty() {
+        if response
+            .dynamic_credentials
+            .iter()
+            .any(|(key, credential)| !is_static_request_metadata(key, credential))
+        {
             bail!("dynamic provider credentials are unsupported in a VM");
         }
         if !response.files.is_empty() {
@@ -531,6 +535,25 @@ async fn respond(client: &mut (impl AsyncWrite + Unpin), status: &str) -> Result
         .await?;
     client.shutdown().await?;
     Ok(())
+}
+
+/// Key prefix OpenShell uses for request metadata (header, query or path
+/// placement) of a static credential (`STATIC_CREDENTIAL_METADATA_PREFIX`).
+const STATIC_CREDENTIAL_METADATA_PREFIX: &str = "static-env:";
+
+/// Whether a `dynamic_credentials` entry only describes where a static
+/// credential goes in a request. Gateways since oss-openshell 53b8eec29 add one
+/// for each static credential whose profile names a header. It mints nothing:
+/// the broker already substitutes the placeholder wherever the request carries
+/// it, so the entry is ignored, as native supervisors ignore an entry without
+/// a token grant. Refusing it withheld every credential of the sandbox.
+fn is_static_request_metadata(
+    key: &str,
+    credential: &openshell_core::proto::v1::ProviderProfileCredential,
+) -> bool {
+    key.starts_with(STATIC_CREDENTIAL_METADATA_PREFIX)
+        && credential.token_grant.is_none()
+        && credential.refresh.is_none()
 }
 
 fn valid_environment_name(name: &str) -> bool {

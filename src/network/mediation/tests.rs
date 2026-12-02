@@ -297,6 +297,50 @@ fn guest_material_holds_placeholders_and_public_trust_only() -> Result<()> {
     Ok(())
 }
 
+/// Gateways since oss-openshell 53b8eec29 describe a static credential's request
+/// placement as a `static-env:` dynamic entry. Foundry, 2 Dec 2026: refusing it
+/// withheld every credential of each thread moved to Docker.
+#[test]
+fn static_request_metadata_installs_and_a_real_dynamic_credential_is_refused() -> Result<()> {
+    use crate::proto::openshell::v1::{ProviderCredentialTokenGrant, ProviderProfileCredential};
+    let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
+    let mut described = AdapterSnapshot::decode(snapshot(1, Some(SECRET)).as_slice())?;
+    described.dynamic_credentials.insert(
+        "static-env:CLAUDE_CODE_OAUTH_TOKEN".into(),
+        ProviderProfileCredential {
+            name: "oauth_token".into(),
+            env_vars: vec!["CLAUDE_CODE_OAUTH_TOKEN".into()],
+            auth_style: "bearer".into(),
+            header_name: "authorization".into(),
+            ..Default::default()
+        },
+    );
+    let material = mediation.install(&described.encode_to_vec());
+    assert_eq!(material.withheld, None);
+    let token = placeholder(&material);
+    assert_eq!(
+        mediation
+            .credentials
+            .resolver_for_endpoint(HOST, 443, "/v1/messages")
+            .and_then(|resolver| resolver.resolve_placeholder(&token).map(str::to_owned))
+            .as_deref(),
+        Some(SECRET)
+    );
+
+    let mut minted = described.clone();
+    minted.provider_env_revision = 2;
+    minted.dynamic_credentials.insert(
+        "static-env:CLAUDE_CODE_OAUTH_TOKEN".into(),
+        ProviderProfileCredential {
+            token_grant: Some(ProviderCredentialTokenGrant::default()),
+            ..Default::default()
+        },
+    );
+    let material = mediation.install(&minted.encode_to_vec());
+    assert!(material.withheld.is_some() && material.environment.is_empty());
+    Ok(())
+}
+
 #[test]
 fn unusable_snapshots_revoke_installed_credentials() -> Result<()> {
     let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
