@@ -1,5 +1,5 @@
 OpenShell Kata (Hamster's microVM compute driver for OpenShell)
-Copyright 2026 Wheel Go Fast Ltd. (Hamster).
+Copyright 2026 Wheel Go Fast, Inc. (Hamster).
 
 This repository holds Hamster's compute driver that runs each OpenShell sandbox
 as its own microVM. It is built against OpenShell
@@ -14,8 +14,12 @@ Licensed under the Apache License, Version 2.0 (see LICENSE-UPSTREAM).
   proto/SHA256SUMS).
 - Files that keep an NVIDIA copyright header were derived from OpenShell and
   modified by Hamster. The Git history records each change and its author.
+- shadcn/ui component references (.agents/skills/interface-design/assets/studio).
+  MIT License; see src/styles/shadcn-LICENSE.md there.
+- Rust guidance skills under .agents/skills (rust-port, rust-best-practices,
+  rust-review). MIT License; see each skill's LICENSE.
 
-Everything else is Copyright 2026 Wheel Go Fast Ltd.
+Everything else is Copyright 2026 Wheel Go Fast, Inc.
 (Hamster) and licensed under the Apache
 License, Version 2.0 (see LICENSE).
 
