@@ -35,8 +35,7 @@
     "security_review": "Independent read-only review: no critical/high findings in final cleanup, restart, lifecycle and boundary delta"
   },
   "evidence": {
-    "runtime": "runtime-rust-summary.md",
-    "security_review": "enforcement-review.txt"
+    "runtime": "runtime-rust-summary.md"
   },
   "unsupported": [
     "Selective native guest filesystem/process/executable identity enforcement against guest root",
