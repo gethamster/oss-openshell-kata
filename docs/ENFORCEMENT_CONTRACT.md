@@ -2,7 +2,7 @@
 
 This contract describes the implemented policy schema and the enforcement
 requirements of the `docker-vm` profile. Local qualification is recorded in
-[enforcement-qualification.json](../evidence/enforcement-qualification.json);
+[enforcement-qualification.json](qualification/enforcement-qualification.json);
 the broader production matrix below remains open. A working Docker daemon or
 a passing upload test does not establish every guarantee below. The runtime must install the controls and
 return host-observed evidence before the adapter admits execution. Unsupported

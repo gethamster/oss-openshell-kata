@@ -4,8 +4,7 @@
   "scope": "Local docker-vm profile; not production, hosted, cross-cloud, or all-OS qualification",
   "source": {
     "sha256": "85417cf764264a4efc6cd89304ae397573a8b20584950d4bc2114a38c8784c96",
-    "algorithm": "SHA256 of sorted UTF-8 path + NUL + file SHA256 + newline entries",
-    "manifest": "enforcement-source-manifest.json"
+    "algorithm": "SHA256 of sorted UTF-8 path + NUL + file SHA256 + newline entries"
   },
   "platform": {
     "host": "macOS Apple Silicon aarch64; nested virtualization",
@@ -36,17 +35,7 @@
     "security_review": "Independent read-only review: no critical/high findings in final cleanup, restart, lifecycle and boundary delta"
   },
   "evidence": {
-    "cli": "enforcement-cli/",
-    "network": "enforcement-kata-root-v1.log",
-    "network_rules": [
-      "enforcement-fence-inet.json",
-      "enforcement-fence-netdev.json"
-    ],
-    "runtime": "runtime-rust-summary.md",
-    "lifetime": "enforcement-lifetime.json",
-    "tests": "enforcement-tests.log",
-    "coverage": "enforcement-coverage.txt",
-    "audit": "enforcement-audit.json"
+    "runtime": "runtime-rust-summary.md"
   },
   "unsupported": [
     "Selective native guest filesystem/process/executable identity enforcement against guest root",

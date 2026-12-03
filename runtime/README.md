@@ -35,7 +35,7 @@ the kernel's memory initialization. Ordinary node operations retain their
 Shared filesystems are disabled. The minimal OCI specification contains no
 host bind mounts or host device entries. The guest agent image is read-only at
 the block-device level. Thin-pool block zeroing is mandatory; an unsafe existing
-pool is rejected. See `evidence/runtime-rust-summary.md` for the resource tests.
+pool is rejected. See `docs/qualification/runtime-rust-summary.md` for the resource tests.
 
 A generation-owned network namespace and veth are created before boot. Host nft
 rules bind to their identity and permit only the guest's dedicated TCP broker
@@ -86,8 +86,7 @@ explicit fixture and control socket.
 
 Delete sandboxes through the official CLI, then stop local services and delete
 the dedicated Lima VM as described in the repository README. Release archives,
-node build outputs and VM disks are disposable after validation; preserve the
-nonsecret qualification evidence in the repository.
+node build outputs and VM disks are disposable after validation.
 
 Restart clears only the pinned Kata profile's stale tap/filter state inside its
 verified namespace. Failed-start shims are matched by full ID, namespace,
