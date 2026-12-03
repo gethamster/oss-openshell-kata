@@ -148,6 +148,6 @@ OpenShell protocol keeps its [own license](proto/LICENSE) and provenance.
 <!-- Repository addresses. When a repository is renamed, change it here. -->
 [repo]: https://github.com/gethamster/oss-openshell-kata
 [issues]: https://github.com/gethamster/oss-openshell-kata/issues
-[hamster-oss]: https://github.com/gethamster/oss-system
+[hamster-oss]: https://github.com/gethamster/hamster
 [adam]: https://github.com/gethamster/adam
 [openshell]: https://github.com/gethamster/oss-openshell
