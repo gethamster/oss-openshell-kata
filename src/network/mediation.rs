@@ -313,12 +313,15 @@ impl Mediation {
             .map(|(_, value)| value.clone())
             .collect();
         let revision = response.provider_env_revision;
+        // Every entry is a `static-env:` placement record (checked above). OpenShell
+        // places each static credential only where its record says (a named header, the
+        // bearer Authorization, a query or a path) and refuses it anywhere else.
         self.credentials
             .install_bound_environment_with_stable_placeholders(
                 revision,
                 response.environment,
                 expirations,
-                HashMap::new(),
+                response.dynamic_credentials,
                 response.static_credential_bindings,
                 response.non_secret_environment_keys,
                 response.stable_placeholder_environment_keys,

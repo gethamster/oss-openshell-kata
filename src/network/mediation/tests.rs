@@ -46,8 +46,46 @@ fn snapshot(revision: u64, secret: Option<&str>) -> Vec<u8> {
                 workload_credential_handle: String::new(),
             },
         );
+        // Gateways since oss-openshell 53b8eec29 send each static credential's
+        // request placement; OpenShell places the credential only there.
+        response
+            .dynamic_credentials
+            .insert(METADATA.into(), bearer_placement());
     }
     response.encode_to_vec()
+}
+
+const METADATA: &str = "static-env:CLAUDE_CODE_OAUTH_TOKEN";
+
+fn bearer_placement() -> crate::proto::openshell::v1::ProviderProfileCredential {
+    crate::proto::openshell::v1::ProviderProfileCredential {
+        name: "oauth_token".into(),
+        env_vars: vec!["CLAUDE_CODE_OAUTH_TOKEN".into()],
+        auth_style: "bearer".into(),
+        header_name: "authorization".into(),
+        ..Default::default()
+    }
+}
+
+/// What TOKEN resolves to in the request header NAME at HOST and PATH, as the
+/// proxy rewrites a request head: never a context-free lookup.
+fn resolved_in_header(
+    mediation: &Mediation,
+    host: &str,
+    path: &str,
+    name: &str,
+    token: &str,
+) -> Option<String> {
+    use openshell_core::secrets::RequestCredentialLocation;
+    mediation
+        .credentials
+        .resolver_for_endpoint(host, 443, path)
+        .and_then(|resolver| {
+            resolver
+                .with_request_location(RequestCredentialLocation::Header(name.into()))
+                .resolve_placeholder(token)
+                .map(str::to_owned)
+        })
 }
 
 /// A local TLS origin that records every request head it receives.
@@ -278,22 +316,12 @@ fn guest_material_holds_placeholders_and_public_trust_only() -> Result<()> {
     assert!(environment.iter().all(|(_, value)| !value.contains(SECRET)));
     assert!(environment.contains(&("NODE_EXTRA_CA_CERTS".into(), GUEST_CA_PATH.into())));
     assert!(environment.contains(&("GIT_SSL_CAINFO".into(), GUEST_BUNDLE_PATH.into())));
-    // The resolver stays scoped to the provider's bound endpoint.
+    // The resolver stays scoped to the provider's bound endpoint and placement.
     assert_eq!(
-        mediation
-            .credentials
-            .resolver_for_endpoint(HOST, 443, "/v1/messages")
-            .and_then(|resolver| resolver.resolve_placeholder(&token).map(str::to_owned))
-            .as_deref(),
+        resolved_in_header(&mediation, HOST, "/v1/messages", "authorization", &token).as_deref(),
         Some(SECRET)
     );
-    assert!(
-        mediation
-            .credentials
-            .resolver_for_endpoint(OTHER, 443, "/")
-            .and_then(|resolver| resolver.resolve_placeholder(&token).map(str::to_owned))
-            .is_none()
-    );
+    assert!(resolved_in_header(&mediation, OTHER, "/", "authorization", &token).is_none());
     Ok(())
 }
 
@@ -319,11 +347,7 @@ fn static_request_metadata_installs_and_a_real_dynamic_credential_is_refused() -
     assert_eq!(material.withheld, None);
     let token = placeholder(&material);
     assert_eq!(
-        mediation
-            .credentials
-            .resolver_for_endpoint(HOST, 443, "/v1/messages")
-            .and_then(|resolver| resolver.resolve_placeholder(&token).map(str::to_owned))
-            .as_deref(),
+        resolved_in_header(&mediation, HOST, "/v1/messages", "authorization", &token).as_deref(),
         Some(SECRET)
     );
 
@@ -346,11 +370,7 @@ fn unusable_snapshots_revoke_installed_credentials() -> Result<()> {
     let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
     let token = placeholder(&mediation.install(&snapshot(1, Some(SECRET))));
     let resolves = |mediation: &Mediation| {
-        mediation
-            .credentials
-            .resolver_for_endpoint(HOST, 443, "/")
-            .and_then(|resolver| resolver.resolve_placeholder(&token).map(str::to_owned))
-            .is_some()
+        resolved_in_header(mediation, HOST, "/", "authorization", &token).is_some()
     };
     assert!(resolves(&mediation));
     let mut withheld = AdapterSnapshot::decode(snapshot(2, Some(SECRET)).as_slice())?;
@@ -791,5 +811,57 @@ fn a_late_bound_guest_is_admitted_only_once_bound_and_never_moves() -> Result<()
     mediation.bind_guest(guest)?;
     assert!(mediation.bind_guest("10.176.0.10".parse()?).is_err());
     assert!(!mediation.admits_peer("10.176.0.10".parse()?));
+    Ok(())
+}
+
+/// OpenShell's placement refusal is kept: a static credential resolves only where its
+/// placement record puts it, and not at all from a context-free lookup.
+#[test]
+fn a_static_credential_outside_its_placement_is_refused() -> Result<()> {
+    use openshell_core::secrets::rewrite_http_header_block;
+    let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
+    let token = placeholder(&mediation.install(&snapshot(1, Some(SECRET))));
+    let resolver = mediation
+        .credentials
+        .resolver_for_endpoint(HOST, 443, "/v1/messages");
+    assert!(
+        resolver
+            .as_deref()
+            .is_some_and(|resolver| resolver.resolve_placeholder(&token).is_none())
+    );
+    assert!(resolved_in_header(&mediation, HOST, "/v1/messages", "x-api-key", &token).is_none());
+    // The request head the proxy forwards: the placed header is rewritten, any other refused.
+    let head = |name: &str| {
+        format!("POST /v1/messages HTTP/1.1\r\nHost: {HOST}\r\n{name}: Bearer {token}\r\n\r\n")
+    };
+    let placed = rewrite_http_header_block(head("Authorization").as_bytes(), resolver.as_deref())
+        .map_err(|_| anyhow!("the placed header must resolve"))?;
+    assert!(String::from_utf8_lossy(&placed.rewritten).contains(SECRET));
+    drop(placed);
+    assert!(rewrite_http_header_block(head("X-Api-Key").as_bytes(), resolver.as_deref()).is_err());
+    Ok(())
+}
+
+/// A credential whose record places it in a named header is refused in Authorization.
+#[test]
+fn a_header_placed_credential_is_refused_in_authorization() -> Result<()> {
+    let mediation = Mediation::new(SANDBOX.into(), Some("10.0.0.2".parse()?), None)?;
+    let mut described = AdapterSnapshot::decode(snapshot(1, Some(SECRET)).as_slice())?;
+    described.dynamic_credentials.insert(
+        METADATA.into(),
+        crate::proto::openshell::v1::ProviderProfileCredential {
+            auth_style: "header".into(),
+            header_name: "x-api-key".into(),
+            ..bearer_placement()
+        },
+    );
+    let token = placeholder(&mediation.install(&described.encode_to_vec()));
+    assert_eq!(
+        resolved_in_header(&mediation, HOST, "/v1/messages", "x-api-key", &token).as_deref(),
+        Some(SECRET)
+    );
+    assert!(
+        resolved_in_header(&mediation, HOST, "/v1/messages", "authorization", &token).is_none()
+    );
     Ok(())
 }
