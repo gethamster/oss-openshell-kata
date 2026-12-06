@@ -73,8 +73,12 @@ async fn refresh(config: &InventoryConfig) -> Result<InfrastructureInventory> {
     let mut deadline = observed + Duration::from_secs(config.freshness_secs);
     for name in &footprint.names {
         let answer = dns::observe(config, name).await?;
-        deadline = deadline.min(answer.valid_until);
-        monotonic_deadline = monotonic_deadline.min(answer.monotonic_deadline);
+        // DNS expiry matters only for addresses whose denial relies on this
+        // answer. A permanent operator deny range already covers its members.
+        if !covered_by_baseline(&answer.cidrs, &config.baseline_denied_cidrs)? {
+            deadline = deadline.min(answer.valid_until);
+            monotonic_deadline = monotonic_deadline.min(answer.monotonic_deadline);
+        }
         footprint.cidrs.extend(answer.cidrs);
     }
     footprint.cidrs.extend(
@@ -105,6 +109,26 @@ async fn refresh(config: &InventoryConfig) -> Result<InfrastructureInventory> {
         .context("invalid completed inventory")?;
     publication::publish(&config.output_path, &inventory)?;
     Ok(inventory)
+}
+
+fn covered_by_baseline(cidrs: &BTreeSet<String>, baseline: &[String]) -> Result<bool> {
+    let baseline = baseline
+        .iter()
+        .map(|value| value.parse::<ipnet::IpNet>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // Negative answers still need DNS expiry: a future answer can add an address.
+    if cidrs.is_empty() {
+        return Ok(false);
+    }
+    for cidr in cidrs {
+        let network: ipnet::IpNet = cidr.parse()?;
+        if !baseline.iter().any(|range| {
+            range.prefix_len() <= network.prefix_len() && range.contains(&network.network())
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn publication_times(

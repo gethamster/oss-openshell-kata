@@ -388,3 +388,20 @@ esac
     dns.await??;
     Ok(())
 }
+
+#[test]
+fn dns_expiry_is_required_for_every_address_outside_permanent_deny_ranges() -> Result<()> {
+    let baseline = vec!["10.80.0.0/16".into()];
+    assert!(covered_by_baseline(
+        &BTreeSet::from(["10.80.4.5/32".into()]),
+        &baseline
+    )?);
+    assert!(!covered_by_baseline(&BTreeSet::new(), &baseline)?);
+    for uncovered in ["10.81.4.5/32", "8.8.8.8/32", "10.0.0.0/8", "fd00::1/128"] {
+        assert!(!covered_by_baseline(
+            &BTreeSet::from(["10.80.4.5/32".into(), uncovered.into()]),
+            &baseline
+        )?);
+    }
+    Ok(())
+}
