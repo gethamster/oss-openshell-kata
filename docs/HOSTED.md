@@ -291,6 +291,12 @@ the actual CNI namespace. `kata-runtime-guard` installs the fence before delegat
 to the pinned official Kata shim. Unsupported identities, absent intent or
 unqualified packet paths fail before VM startup.
 
+For AWS VPC CNI's synthetic `169.254.1.1` gateway, the wrapper also installs an
+exact permanent host neighbor before VM startup. It verifies both veth peer
+indices, the guest and gateway MAC addresses, and the direct host route first.
+This avoids admitting node-source ARP through the guest packet guard. Removing
+the CNI veth removes its neighbor entry; no broader ARP or TCP allowance is added.
+
 The inspected upstream containerd 2.2.7 `podsandbox` path completes CNI before
 [sandbox creation/start](https://github.com/containerd/containerd/blob/v2.2.7/internal/cri/server/sandbox_run.go#L241).
 It passes the configured

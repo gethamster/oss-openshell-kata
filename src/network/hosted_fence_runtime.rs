@@ -253,6 +253,7 @@ fn wrap_shim(config: &GuardConfig, args: &[String]) -> Result<()> {
                 } else {
                     in_network_namespace(config, &netns, uid, Mode::Install)?;
                 }
+                super::hosted_fence_neighbor::initialize(config, &netns, &intent)?;
             }
             Some("container") => {
                 let retained = read_retained(uid)?;
