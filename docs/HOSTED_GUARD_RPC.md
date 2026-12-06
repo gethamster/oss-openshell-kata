@@ -73,6 +73,11 @@ the node observer need not receive gateway private credentials:
 }
 ```
 
+Both peers use a connection-specific TLS policy: prefer X25519MLKEM768 when
+supported, retain P384, and allow only AES-256-GCM or ChaCha20-Poly1305. Plain
+X25519, P256, and AES-128 cannot negotiate. This policy preserves certificate
+signature compatibility and does not change the adapter's other TLS clients.
+
 The adapter connects to the observed guard Pod IP on port 9443. It verifies the
 fixed server role name `runtime-guard.kata-system.internal`. The operator issues
 that exact SAN, without a wildcard. The client exposes no arbitrary server-name

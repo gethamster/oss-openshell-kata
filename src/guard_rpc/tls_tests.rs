@@ -1,5 +1,5 @@
 use super::{
-    server::{ProofServer, router, tls},
+    server::{ProofServer, incoming, router},
     tests::{NODE, POD, nonce},
     *,
 };
@@ -19,7 +19,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server};
 
@@ -59,26 +58,57 @@ fn certificates_with_name(root: &Path, server_dns_name: &str) -> Result<()> {
             "/CN=guard-test-ca",
         ],
     )?;
-    for (name, usage) in [
-        ("server", "serverAuth"),
-        ("client", "clientAuth"),
-        ("other", "clientAuth"),
+    // LibreSSL otherwise emits explicit EC parameters, unlike WebPKI's named curves.
+    openssl(
+        root,
+        &[
+            "req",
+            "-x509",
+            "-nodes",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:secp384r1",
+            "-pkeyopt",
+            "ec_param_enc:named_curve",
+            "-sha384",
+            "-keyout",
+            "p384-ca.key",
+            "-out",
+            "p384-ca.crt",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=guard-test-p384-ca",
+        ],
+    )?;
+    for (name, usage, algorithm) in [
+        ("server", "serverAuth", "ec"),
+        ("client", "clientAuth", "rsa:2048"),
+        ("p384", "clientAuth", "ec"),
+        ("other", "clientAuth", "rsa:2048"),
     ] {
-        openssl(
-            root,
-            &[
-                "req",
-                "-nodes",
-                "-newkey",
-                "rsa:2048",
-                "-keyout",
-                &format!("{name}.key"),
-                "-out",
-                &format!("{name}.csr"),
-                "-subj",
-                &format!("/CN={name}"),
-            ],
-        )?;
+        let key = format!("{name}.key");
+        let csr = format!("{name}.csr");
+        let subject = format!("/CN={name}");
+        let mut args = vec![
+            "req", "-nodes", "-newkey", algorithm, "-keyout", &key, "-out", &csr, "-subj", &subject,
+        ];
+        if algorithm == "ec" {
+            args.extend([
+                "-pkeyopt",
+                "ec_paramgen_curve:secp384r1",
+                "-pkeyopt",
+                "ec_param_enc:named_curve",
+                "-sha384",
+            ]);
+        }
+        openssl(root, &args)?;
+        let (ca, ca_key) = if algorithm == "ec" {
+            ("p384-ca.crt", "p384-ca.key")
+        } else {
+            ("ca.crt", "ca.key")
+        };
         fs::write(
             root.join(format!("{name}.ext")),
             format!(
@@ -91,12 +121,17 @@ fn certificates_with_name(root: &Path, server_dns_name: &str) -> Result<()> {
             &[
                 "x509",
                 "-req",
+                if algorithm == "ec" {
+                    "-sha384"
+                } else {
+                    "-sha256"
+                },
                 "-in",
                 &format!("{name}.csr"),
                 "-CA",
-                "ca.crt",
+                ca,
                 "-CAkey",
-                "ca.key",
+                ca_key,
                 "-CAcreateserial",
                 "-out",
                 &format!("{name}.crt"),
@@ -111,6 +146,12 @@ fn certificates_with_name(root: &Path, server_dns_name: &str) -> Result<()> {
             fs::Permissions::from_mode(0o600),
         )?;
     }
+    let bundle = [
+        fs::read(root.join("ca.crt"))?,
+        fs::read(root.join("p384-ca.crt"))?,
+    ]
+    .concat();
+    fs::write(root.join("ca.crt"), bundle)?;
     Ok(())
 }
 pub(super) fn proof(pod: &str, nonce: &str) -> Result<HostedFenceResponse> {
@@ -172,6 +213,13 @@ impl Fixture {
         verifier: impl Fn(&str, &str) -> Result<HostedFenceResponse> + Send + Sync + 'static,
         name: &str,
     ) -> Result<Self> {
+        Self::with_provider(verifier, name, super::tls::provider()?).await
+    }
+    async fn with_provider(
+        verifier: impl Fn(&str, &str) -> Result<HostedFenceResponse> + Send + Sync + 'static,
+        name: &str,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
         certificates_with_name(root.path(), name)?;
         let config = GuardClientConfig {
@@ -180,20 +228,25 @@ impl Fixture {
             certificate_file: root.path().join("client.crt"),
             private_key_file: root.path().join("client.key"),
         };
-        let allowed = format!(
-            "{:x}",
-            Sha256::digest(openssl(
-                root.path(),
-                &["x509", "-in", "client.crt", "-outform", "DER"]
-            )?)
-        );
+        let allowed = ["client.crt", "p384.crt"]
+            .into_iter()
+            .map(|name| {
+                Ok(format!(
+                    "{:x}",
+                    Sha256::digest(openssl(
+                        root.path(),
+                        &["x509", "-in", name, "-outform", "DER"]
+                    )?)
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let cfg = GuardServerConfig {
             version: 1,
             bind: Some("10.20.0.1:9443".parse()?),
             certificate_file: root.path().join("server.crt"),
             private_key_file: root.path().join("server.key"),
             client_ca_file: root.path().join("ca.crt"),
-            allowed_client_certificate_sha256: vec![allowed],
+            allowed_client_certificate_sha256: allowed,
         };
         fs::write(
             root.path().join("client.json"),
@@ -218,10 +271,9 @@ impl Fixture {
         let stopped = stop.clone();
         let task = tokio::spawn(
             Server::builder()
-                .tls_config(tls(&cfg)?)?
                 .add_service(router(server))
                 .serve_with_incoming_shutdown(
-                    TcpListenerStream::new(listener),
+                    incoming(listener, super::tls::server(&cfg, provider)?),
                     stopped.cancelled_owned(),
                 ),
         );
@@ -266,6 +318,146 @@ impl Drop for Fixture {
         self.stop.cancel();
         self.task.abort();
     }
+}
+
+fn only_policy(
+    group: rustls::NamedGroup,
+    suite: rustls::CipherSuite,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|candidate| candidate.name() == group);
+    provider
+        .cipher_suites
+        .retain(|candidate| candidate.suite() == suite);
+    assert_eq!(provider.kx_groups.len(), 1, "test group is supported");
+    assert_eq!(provider.cipher_suites.len(), 1, "test cipher is supported");
+    Arc::new(provider)
+}
+
+#[test]
+fn guard_policy_excludes_weak_groups_and_ciphers() -> Result<()> {
+    let provider = super::tls::provider()?;
+    assert_eq!(
+        provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>(),
+        [
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::secp384r1
+        ]
+    );
+    assert!(provider.cipher_suites.iter().all(|suite| matches!(
+        suite.suite(),
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+            | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    )));
+    assert_eq!(
+        provider
+            .signature_verification_algorithms
+            .supported_schemes(),
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn strong_tls_negotiates_and_preserves_old_and_p384_client_pins() -> Result<()> {
+    let f = Fixture::new(proof).await?;
+    for (identity, group) in [
+        ("client", rustls::NamedGroup::secp384r1),
+        ("p384", rustls::NamedGroup::secp384r1),
+        ("p384", rustls::NamedGroup::X25519MLKEM768),
+    ] {
+        let config = GuardClientConfig {
+            certificate_file: f.root.path().join(format!("{identity}.crt")),
+            private_key_file: f.root.path().join(format!("{identity}.key")),
+            ..f.config.clone()
+        };
+        let tls = super::tls::client(
+            &config,
+            only_policy(group, rustls::CipherSuite::TLS13_AES_256_GCM_SHA384),
+        )?;
+        let stream = tokio_rustls::TlsConnector::from(tls.clone())
+            .connect(
+                rustls::pki_types::ServerName::try_from(SERVER_NAME)?,
+                tokio::net::TcpStream::connect(f.address).await?,
+            )
+            .await?;
+        let session = stream.get_ref().1;
+        assert_eq!(
+            session
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(group)
+        );
+        assert_eq!(
+            session.negotiated_cipher_suite().map(|suite| suite.suite()),
+            Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_eq!(session.alpn_protocol(), Some(b"h2".as_slice()));
+        drop(stream);
+        let channel = client::connect(f.address, NODE, tls).await?;
+        let mut rpc = wire::node_fence_proof_client::NodeFenceProofClient::new(channel);
+        let response = rpc
+            .verify(wire::VerifyRequest {
+                pod_uid: POD.into(),
+                nonce: nonce().into(),
+            })
+            .await?
+            .into_inner();
+        client::decode(&response.proof_json, NODE, POD, nonce())?;
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_peers_reject_weak_only_tls_before_reading_host_state() -> Result<()> {
+    let f = Fixture::new(proof).await?;
+    for (group, suite) in [
+        (
+            rustls::NamedGroup::X25519,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        ),
+        (
+            rustls::NamedGroup::secp256r1,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        ),
+        (
+            rustls::NamedGroup::secp384r1,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        ),
+    ] {
+        let weak = only_policy(group, suite);
+        let tls = super::tls::client(&f.config, weak.clone())?;
+        assert!(
+            client::connect(f.address, NODE, tls).await.is_err(),
+            "server rejected {group:?}/{suite:?}"
+        );
+        let weak_server = Fixture::with_provider(proof, SERVER_NAME, weak).await?;
+        assert!(
+            client::request(weak_server.address, NODE, &weak_server.config, POD, nonce())
+                .await
+                .is_err(),
+            "client rejected {group:?}/{suite:?}"
+        );
+        assert_eq!(weak_server.calls.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    // A rejected handshake must not shut down the listener.
+    client::request(f.address, NODE, &f.config, POD, nonce()).await?;
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]
