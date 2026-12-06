@@ -1,6 +1,6 @@
 use super::{
     DEADLINE, MAX_PROOF, MAX_REQUEST, canonical_uuid,
-    config::{FileKind, GuardServerConfig, read_file},
+    config::GuardServerConfig,
     wire::{
         VerifyRequest, VerifyResponse,
         node_fence_proof_server::{NodeFenceProof, NodeFenceProofServer},
@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use tonic::{
     Request, Response, Status,
     transport::{
-        Certificate, Identity, Server, ServerTlsConfig,
+        Server,
         server::{TcpConnectInfo, TlsConnectInfo},
     },
 };
@@ -112,17 +112,31 @@ pub(super) fn router(server: ProofServer) -> NodeFenceProofServer<ProofServer> {
         .max_decoding_message_size(MAX_REQUEST)
         .max_encoding_message_size(MAX_PROOF + 16)
 }
-pub(super) fn tls(config: &GuardServerConfig) -> Result<ServerTlsConfig> {
-    Ok(ServerTlsConfig::new()
-        .identity(Identity::from_pem(
-            read_file(&config.certificate_file, FileKind::Public)?,
-            read_file(&config.private_key_file, FileKind::PrivateKey)?,
-        ))
-        .client_ca_root(Certificate::from_pem(read_file(
-            &config.client_ca_file,
-            FileKind::Public,
-        )?))
-        .client_auth_optional(false))
+// Tonic's Connected implementation for TlsStream preserves the peer certificates
+// consumed by ProofServer::authorize; do not erase that stream's type here.
+pub(super) fn incoming(
+    listener: tokio::net::TcpListener,
+    config: Arc<rustls::ServerConfig>,
+) -> impl futures::Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>>
+{
+    use futures::StreamExt;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    tokio_stream::wrappers::TcpListenerStream::new(listener)
+        .map(move |stream| {
+            let acceptor = acceptor.clone();
+            async move {
+                let stream = stream?;
+                tokio::time::timeout(DEADLINE, acceptor.accept(stream))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "guard TLS handshake timed out",
+                        )
+                    })?
+            }
+        })
+        .buffer_unordered(16)
 }
 
 /// Serve only fresh node-fence evidence after validating node-owned configuration.
@@ -135,11 +149,12 @@ pub async fn serve(path: &Path, bind_override: Option<std::net::SocketAddr>) -> 
         config.allowed_client_certificate_sha256.clone(),
         Arc::new(crate::network::hosted_fence::verify_hosted_fence),
     );
+    let tls = super::tls::server(&config, super::tls::provider()?)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     Server::builder()
-        .tls_config(tls(&config)?)?
         .concurrency_limit_per_connection(16)
         .add_service(router(server))
-        .serve(bind)
+        .serve_with_incoming(incoming(listener, tls))
         .await?;
     Ok(())
 }

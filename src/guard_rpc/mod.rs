@@ -3,6 +3,7 @@
 mod client;
 mod config;
 mod server;
+mod tls;
 
 pub use client::verify_remote;
 pub use config::{GuardClientConfig, GuardServerConfig};
