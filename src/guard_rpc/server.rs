@@ -136,7 +136,7 @@ pub(super) fn incoming(
                     })?
             }
         })
-        .buffer_unordered(16)
+        .buffer_unordered(usize::MAX)
 }
 
 /// Serve only fresh node-fence evidence after validating node-owned configuration.
