@@ -302,7 +302,8 @@ mod tests {
             super::reservation("w", "g", default.cpu, default.memory_gib),
             serde_json::json!({"resourceId":"w","generation":"g","cpuMillis":2000,"memoryBytes":4_i64<<30,"docker":true})
         );
-        let large = crate::resource_shape::ResourceShape::parse("large=8,16Gi,100Gi").unwrap();
+        let large = crate::resource_shape::ResourceShape::parse("large=8,16Gi,100Gi")
+            .expect("valid large resource shape");
         let reserved = super::reservation("w", "g", large.cpu, large.memory_gib);
         assert_eq!(
             (

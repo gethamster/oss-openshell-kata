@@ -164,7 +164,7 @@ impl server::Handler for Handler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        _: &russh::keys::PublicKey,
+        _: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth> {
         self.auth_none(user).await
     }
