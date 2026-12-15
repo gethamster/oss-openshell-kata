@@ -352,18 +352,10 @@ pub async fn lifecycle_for_network(
     } else {
         command.env_remove("OPENSHELL_KATA_INITIAL_NETWORK_POLICY_FILE");
     }
-    for (name, value) in [
-        ("OPENSHELL_KATA_GUEST_IMAGE", &config.guest_image),
-        (
-            "OPENSHELL_KATA_GUEST_NETWORK_CIDR",
-            &config.guest_network_cidr,
-        ),
-    ] {
-        if let Some(value) = value {
-            command.env(name, value);
-        } else {
-            command.env_remove(name);
-        }
+    if let Some(image) = &config.guest_image {
+        command.env("OPENSHELL_KATA_GUEST_IMAGE", image);
+    } else {
+        command.env_remove("OPENSHELL_KATA_GUEST_IMAGE");
     }
     if let Some(workspace) = workspace {
         command.env("OPENSHELL_KATA_WORKSPACE", workspace);
@@ -455,10 +447,6 @@ pub async fn verify_runtime(
         .args(&config.lifecycle_arg)
         .arg("verify")
         .arg(&sandbox.id)
-        .env(
-            "OPENSHELL_KATA_GUEST_NETWORK_CIDR",
-            config.guest_network_cidr.as_deref().unwrap_or(""),
-        )
         .stdin(Stdio::null())
         .kill_on_drop(true);
     hosted_environment(&mut command, config);
@@ -608,6 +596,11 @@ fn hosted_environment(command: &mut Command, config: &Config) {
     } else {
         command.env_remove("OPENSHELL_KATA_HOSTED_NETWORK_CONFIG");
     }
+    if let Some(cidr) = &config.guest_network_cidr {
+        command.env("OPENSHELL_KATA_GUEST_NETWORK_CIDR", cidr);
+    } else {
+        command.env_remove("OPENSHELL_KATA_GUEST_NETWORK_CIDR");
+    }
 }
 
 /// Renew authority only with a newly compiled fresh gateway snapshot.
@@ -629,10 +622,6 @@ pub async fn enforce_hosted_network(
         .arg(&nonce)
         .env("OPENSHELL_KATA_NETWORK_POLICY_FILE", file.path())
         .env("OPENSHELL_KATA_RUNTIME_IDENTITY", identity)
-        .env(
-            "OPENSHELL_KATA_GUEST_NETWORK_CIDR",
-            config.guest_network_cidr.as_deref().unwrap_or(""),
-        )
         .stdin(Stdio::null());
     let output = bounded_output(command, Duration::from_secs(15)).await?;
     if !output.status.success() {

@@ -680,3 +680,25 @@ async fn cancelled_clients_do_not_release_running_host_verification_capacity() -
     assert_eq!(status.code(), tonic::Code::ResourceExhausted);
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_connections_do_not_hold_back_a_real_handshake() -> Result<()> {
+    let f = Fixture::new(proof).await?;
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(tokio::net::TcpStream::connect(f.address).await?);
+    }
+    let tls = super::tls::client(&f.config, super::tls::provider()?)?;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio_rustls::TlsConnector::from(tls).connect(
+            rustls::pki_types::ServerName::try_from(SERVER_NAME)?,
+            tokio::net::TcpStream::connect(f.address).await?,
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("idle connections held back the handshake"))??;
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    drop(idle);
+    Ok(())
+}

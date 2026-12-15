@@ -373,3 +373,57 @@ async fn revalidation_defers_missed_deadlines_but_never_a_verified_violation() {
         assert!(!revalidation_deferrable(&verified, Duration::ZERO));
     }
 }
+
+#[tokio::test]
+async fn provider_credentials_step_carries_guest_network_cidr() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut cfg = config(root.path(), RuntimeProfile::Kubernetes);
+    let hosted_network_config = root.path().join("hosted-network.json");
+    cfg.hosted_network_config = Some(hosted_network_config.clone());
+    let id = SandboxId::parse("fixture")?;
+    let snapshot_path = root.path().join("snapshot.bin");
+    let env_path = root.path().join("credentials.env");
+    let material = serde_json::json!({
+        "sandbox_id": "fixture",
+        "provider_env_revision": 1,
+        "environment": {
+            "CLAUDE_CODE_OAUTH_TOKEN": "openshell:resolve:env:CLAUDE_CODE_OAUTH_TOKEN"
+        },
+        "ca_certificate": "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n"
+    });
+    let material_path = root.path().join("material.json");
+    fs::write(&material_path, serde_json::to_vec(&material)?)?;
+    script(
+        &cfg.lifecycle,
+        &format!(
+            "cat > '{snapshot}'\n\
+             [ \"$1\" = credentials ] && [ \"$2\" = fixture ] || exit 30\n\
+             if [ \"${{OPENSHELL_KATA_GUEST_NETWORK_CIDR+x}}\" != x ]; then\n\
+               echo 'explicit operator guest network CIDR required: environment variable not found' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s\\n%s\\n' \"$OPENSHELL_KATA_GUEST_NETWORK_CIDR\" \"$OPENSHELL_KATA_HOSTED_NETWORK_CONFIG\" > '{env}'\n\
+             cat '{material}'",
+            snapshot = snapshot_path.display(),
+            env = env_path.display(),
+            material = material_path.display(),
+        ),
+    )?;
+    let snapshot = b"provider-snapshot-fixture";
+    let observed = guest::install_provider_credentials(&cfg, &id, snapshot).await?;
+    assert_eq!(observed.sandbox_id, "fixture");
+    assert_eq!(observed.provider_env_revision, 1);
+    assert_eq!(
+        observed
+            .environment
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .map(String::as_str),
+        Some("openshell:resolve:env:CLAUDE_CODE_OAUTH_TOKEN")
+    );
+    assert_eq!(fs::read(&snapshot_path)?, snapshot);
+    assert_eq!(
+        fs::read_to_string(&env_path)?,
+        format!("10.176.0.0/16\n{}\n", hosted_network_config.display())
+    );
+    Ok(())
+}
