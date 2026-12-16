@@ -431,7 +431,22 @@ fn every_sandbox_gets_its_own_ca_and_the_key_never_reaches_the_guest() -> Result
         guest.path().join("etc/ssl/certs/ca-certificates.crt"),
         "-----BEGIN CERTIFICATE-----\nSYSTEM\n-----END CERTIFICATE-----",
     )?;
+    // Model the directory left by a 077 service umask without changing the
+    // process-wide mask for parallel tests.
+    let public = guest.path().join("etc/openshell-tls");
+    std::fs::create_dir(&public)?;
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o700))?;
     install_guest_trust(guest.path(), &first)?;
+    assert_eq!(
+        std::fs::metadata(&public)?.permissions().mode() & 0o777,
+        0o755
+    );
+    for file in ["openshell-ca.pem", "ca-bundle.pem"] {
+        assert_eq!(
+            std::fs::metadata(public.join(file))?.permissions().mode() & 0o777,
+            0o644
+        );
+    }
     let ca = std::fs::read_to_string(guest.path().join("etc/openshell-tls/openshell-ca.pem"))?;
     let bundle = std::fs::read_to_string(guest.path().join("etc/openshell-tls/ca-bundle.pem"))?;
     assert_eq!(ca, first);
@@ -466,6 +481,11 @@ fn guest_trust_never_follows_links_out_of_the_guest_root() -> Result<()> {
     install_guest_trust(guest.path(), &certificate)?;
     let bundle = std::fs::read_to_string(guest.path().join("etc/openshell-tls/ca-bundle.pem"))?;
     assert!(!bundle.contains("HOST-ONLY-CONTENT"));
+    let public = guest.path().join("etc/openshell-tls");
+    let private = guest.path().join("etc/private");
+    std::fs::rename(&public, &private)?;
+    std::os::unix::fs::symlink("private", &public)?;
+    assert!(install_guest_trust(guest.path(), &certificate).is_err());
     std::fs::remove_dir_all(guest.path().join("etc"))?;
     std::os::unix::fs::symlink(host.path(), guest.path().join("etc"))?;
     assert!(install_guest_trust(guest.path(), &certificate).is_err());
