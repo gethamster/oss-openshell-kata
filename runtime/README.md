@@ -99,17 +99,22 @@ its hard deadline.
 
 ## Dedicated native x86 Linux node
 
-The `linux-local` transport runs bounded `sudo -n -- timeout` commands directly
-on a dedicated Linux host. It does not invoke Lima or Kubernetes. The adapter
-still uses `--runtime-profile local`; choose the node and resource contract with
-trusted service environment settings:
+On dedicated Linux nodes the signed installer allows the operator to request
+one guest lifecycle operation at a time. The only elevated entry point is
+`/usr/bin/python3 -I /opt/openshell-kata/linux_node.py --operate`. The caller
+sends a typed request over standard input. The node chooses the binaries,
+resource profile, capacity and state directory, reads the installed service's
+VM policy and image set, and checks the request against those limits. Container
+operations retain their individual deadlines. Only the route to the guest
+is readable by the individual operator account.
 
-```sh
-OPENSHELL_KATA_NODE_TRANSPORT=linux-local
-OPENSHELL_KATA_RESOURCE_PROFILE=foundry-build
-OPENSHELL_KATA_STATE_DIR=/var/lib/system/kata/private-state
-OPENSHELL_KATA_MAX_SANDBOXES=48
-```
+For an existing node, drain retained guests before moving from user-owned
+lifecycle state to root-owned state. Install the signed runtime and setup module
+together, verify the installed binary digests, and run
+`sudo runtime/setup-linux.sh --install-operator` as part of the node upgrade.
+This replaces the former timeout grant. The installed service must name its
+root-owned policy and guest image. The shared account cannot select a program,
+pass node command arguments or choose a different state directory.
 
 The lifecycle also accepts `--node-transport linux-local` and
 `--resource-profile foundry-build`. The fixed build profile admits exactly
