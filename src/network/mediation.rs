@@ -608,6 +608,7 @@ pub fn generate_ca(directory: &Path) -> Result<String> {
 /// # Errors
 /// Fails on an invalid certificate or a path that escapes the guest root.
 pub fn install_guest_trust(root: &Path, certificate: &str) -> Result<()> {
+    use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
     use cap_std::fs::{Dir, DirBuilder, OpenOptions, Permissions};
     use cap_std::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::io::{Read as _, Write as _};
@@ -639,17 +640,26 @@ pub fn install_guest_trust(root: &Path, certificate: &str) -> Result<()> {
     }
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(0o755);
-    root.create_dir_with("etc/openshell-tls", &builder)?;
+    let etc = root.open_dir_nofollow("etc")?;
+    etc.create_dir_with("openshell-tls", &builder)?;
+    let trust = etc.open_dir_nofollow("openshell-tls")?;
+    // The host service uses umask 077. Open only the public certificate
+    // directory to the guest user, without changing the service's umask.
+    trust
+        .open(".")?
+        .set_permissions(Permissions::from_mode(0o755))?;
     for (path, contents) in [
-        ("etc/openshell-tls/openshell-ca.pem", certificate.to_owned()),
-        (
-            "etc/openshell-tls/ca-bundle.pem",
-            format!("{system}{certificate}"),
-        ),
+        ("openshell-ca.pem", certificate.to_owned()),
+        ("ca-bundle.pem", format!("{system}{certificate}")),
     ] {
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o644);
-        let mut file = root.open_with(path, &options)?;
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .follow(FollowSymlinks::No);
+        let mut file = trust.open_with(path, &options)?;
         file.write_all(contents.as_bytes())?;
         file.set_permissions(Permissions::from_mode(0o644))?;
         file.sync_all()?;
