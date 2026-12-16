@@ -40,6 +40,52 @@ struct Arguments {
     )]
     max_sandboxes: Option<u8>,
 }
+/// The signed operator accepts a typed request, never the caller's node command,
+/// file names, resource profile, transport, or environment.
+fn request_node(args: &Arguments) -> Result<()> {
+    use openshell_kata::profile::VmPolicy;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let policy = args
+        .policy_file
+        .as_deref()
+        .map(VmPolicy::load)
+        .transpose()?;
+    let image = args
+        .image
+        .clone()
+        .or_else(|| std::env::var("OPENSHELL_KATA_GUEST_IMAGE").ok());
+    let request = serde_json::json!({
+        "action": args.action, "id": args.id, "nonce": args.proof_nonce,
+        "image": image, "policy": policy,
+    });
+    let mut child = Command::new("/usr/bin/sudo")
+        .env_clear()
+        .args([
+            "-n",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "/opt/openshell-kata/linux_node.py",
+            "--operate",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("running native node operator")?;
+    let mut pipe = child.stdin.take().context("missing operator input")?;
+    writeln!(pipe, "{request}")?;
+    if args.action == "credentials" {
+        let bound = openshell_kata::network::mediation::MAX_SNAPSHOT_BYTES as u64 + 1;
+        std::io::copy(&mut std::io::stdin().take(bound), &mut pipe)?;
+    }
+    drop(pipe);
+    if !child.wait()?.success() {
+        bail!("native node operation failed");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Arguments::parse();
@@ -50,6 +96,9 @@ async fn main() -> Result<()> {
     if let Ok(value) = std::env::var("OPENSHELL_KATA_RESOURCE_PROFILE") {
         args.resource_profile =
             ResourceProfile::from_str(&value, false).map_err(anyhow::Error::msg)?;
+    }
+    if args.node_transport == NodeTransport::LinuxLocal && !rustix::process::geteuid().is_root() {
+        return request_node(&args);
     }
     if args.action == "reap-shim" {
         let count = openshell_kata::runtime::containerd::reap_shim(

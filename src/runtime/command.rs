@@ -308,14 +308,8 @@ impl Node {
                 ],
             ),
             NodeTransport::LinuxLocal => (
-                "sudo",
-                vec![
-                    "-n".into(),
-                    "--".into(),
-                    "timeout".into(),
-                    "--signal=KILL".into(),
-                    timeout.as_secs().to_string().into(),
-                ],
+                "/usr/bin/timeout",
+                vec!["--signal=KILL".into(), timeout.as_secs().to_string().into()],
             ),
         };
         arguments.extend_from_slice(args);
@@ -414,20 +408,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn linux_local_transport_has_noninteractive_privilege_and_bounded_timeout() {
+    fn linux_local_transport_does_not_elevate_arbitrary_commands() {
         let node = Node::with_transport("native", NodeTransport::LinuxLocal).expect("native node");
         let (program, args) = node.node_invocation(
             &["printf".into(), "a b; $x".into()],
             Duration::from_secs(90),
         );
-        assert_eq!(program, "sudo");
+        assert_eq!(program, "/usr/bin/timeout");
         assert_eq!(
             args,
             vec![
-                OsString::from("-n"),
-                "--".into(),
-                "timeout".into(),
-                "--signal=KILL".into(),
+                OsString::from("--signal=KILL"),
                 "90".into(),
                 "printf".into(),
                 "a b; $x".into()

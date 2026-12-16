@@ -74,6 +74,53 @@ class NativeNodeTests(unittest.TestCase):
             node.ssh_configuration('foundry\nPermitRootLogin yes')
 
 
+
+    def test_operator_rule_grants_one_isolated_invocation(self):
+        self.assertEqual(node.operator_rule('runtime'),
+                         'runtime ALL=(root) NOPASSWD: NOSETENV: /usr/bin/python3 -I /opt/openshell-kata/linux_node.py --operate\n')
+        for name in ['root', 'other ALL', 'name\n', '#1', '%group']:
+            with self.assertRaises(ValueError):
+                node.operator_rule(name)
+
+    def test_lifecycle_requests_use_only_installed_inputs(self):
+        from unittest.mock import patch
+        config = dict(resource_profile='foundry-build', max_sandboxes=4)
+        dest = dict(host='example.org', port=443)
+        policy = dict(resources={'vcpus': 32}, network=dict(tcp_allow=[dest]))
+        image = 'registry.example.org/guest@sha256:' + 'a' * 64
+        request = dict(action='create', id='guest-1', policy=policy, image=image, nonce='a' * 32)
+        with tempfile.TemporaryDirectory() as temp, patch.object(node, 'authority', return_value=(policy, {image})):
+            args = node.request_arguments(request, config, Path(temp))
+            self.assertEqual(args[:3], ['/opt/openshell-kata/kata-runtime', 'create', 'guest-1'])
+            self.assertIn(str(node.PRIVATE), args)
+            self.assertEqual(args[-1], image)
+            for change in (dict(action='set-spec'), dict(action='watchdog'), dict(action='reap-shim'),
+                           dict(action='/bin/sh'), dict(id='../a'), dict(id='--help'), dict(nonce='-x'),
+                           dict(image='registry.example.org/untrusted@sha256:' + 'a' * 64),
+                           dict(image='--vm'), dict(policy_file='/etc/shadow'), dict(node_binary='/bin/sh'),
+                           dict(policy=dict(policy, resources={'vcpus': 64})),
+                           dict(policy=dict(policy, network=dict(tcp_allow=[dict(dest, port=80)]))),
+                           dict(policy=dict(policy, network=dict(tcp_allow_public_ports=[443])))):
+                with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
+                    node.request_arguments(dict(request, **change), config, Path(temp))
+
+    def test_lifecycle_policy_cannot_drop_required_inspection(self):
+        dest = dict(host='example.org', port=443)
+        ceiling = dict(network=dict(tcp_allow=[dest], tls_inspect=[dict(dest, access='full')]))
+        node.validate_policy(dict(network=dict(tcp_allow=[])), ceiling)
+        with self.assertRaises(ValueError):
+            node.validate_policy(dict(network=dict(tcp_allow=[dest])), ceiling)
+
+    def test_operator_rejects_untrusted_paths(self):
+        with self.assertRaises(ValueError):
+            node.trusted(Path('../control'))
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / 'link'
+            link.symlink_to('/dev/null')
+            with self.assertRaises(ValueError):
+                node.trusted(link)
+
+
 class NativeSetupIntegrationTests(unittest.TestCase):
     """Execute install/reboot/verify against a filesystem and command fixture."""
 

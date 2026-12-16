@@ -8,7 +8,9 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import shlex
 import shutil
+import tempfile
 import stat
 import subprocess
 import sys
@@ -271,6 +273,179 @@ def verify(config):
     return dict(config, node_verified=True)
 
 
+OPERATOR_COMMAND = '/usr/bin/python3 -I /opt/openshell-kata/linux_node.py --operate'
+OPERATOR_RULE = Path('/etc/sudoers.d/openshell-kata-operator')
+UNIT = Path('/etc/systemd/system/standalone-kata.service')
+PRIVATE = Path('/var/lib/openshell-kata/lifecycle')
+ROUTES = Path('/var/lib/openshell-kata-routes')
+MAX_REQUEST = 1024 * 1024
+
+
+def operator_rule(account):
+    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', account) or account == 'root':
+        raise ValueError('invalid operator account')
+    return f'{account} ALL=(root) NOPASSWD: NOSETENV: {OPERATOR_COMMAND}\n'
+
+
+def install_operator(account):
+    rule = operator_rule(account)
+    # visudo checks the exact text outside the active include directory first.
+    with tempfile.NamedTemporaryFile(mode='w', dir=CONFIG.parent) as candidate:
+        candidate.write(rule)
+        candidate.flush()
+        run('visudo', '-cf', candidate.name)
+    write(OPERATOR_RULE, rule, 0o440)
+
+
+def trusted(path):
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('absolute node path required')
+    for entry in (*reversed(path.parents), path):
+        info = entry.lstat()
+        if info.st_uid or info.st_mode & 0o022 or not (
+                stat.S_ISREG(info.st_mode) if entry == path else stat.S_ISDIR(info.st_mode)):
+            raise ValueError('untrusted operator path')
+    if info.st_size > MAX_REQUEST:
+        raise ValueError('oversized operator input')
+    return path.read_bytes()
+
+
+def authority():
+    # Only the installed service can select the image set and policy ceiling.
+    lines = trusted(UNIT).decode().splitlines()
+    command, = [line.removeprefix('ExecStart=') for line in lines if line.startswith('ExecStart=')]
+    words = shlex.split(command)
+
+    def arguments(flag):
+        return [words[i + 1] for i, word in enumerate(words) if word == flag]
+
+    policy, = arguments('--vm-policy')
+    main, = arguments('--guest-image')
+    images = {main, *arguments('--additional-guest-image')}
+    for file in arguments('--additional-guest-images-file'):
+        extra = json.loads(trusted(Path(file)))
+        if not isinstance(extra, list) or not all(isinstance(i, str) for i in extra):
+            raise ValueError('invalid guest images')
+        images.update(extra)
+    return json.loads(trusted(Path(policy))), images
+
+
+def validate_policy(policy, ceiling):
+    if not isinstance(policy, dict) or set(policy) != set(ceiling):
+        raise ValueError('unexpected VM policy')
+    if any(policy[k] != ceiling[k] for k in ceiling if k != 'network'):
+        raise ValueError('VM policy exceeds installed ceiling')
+    network = policy['network']
+    allowed = ceiling['network']
+    if not isinstance(network, dict) or set(network) - {'tcp_allow', 'tls_inspect'}:
+        raise ValueError('unexpected network features')
+    for endpoint in network.get('tcp_allow', []):
+        if endpoint not in allowed.get('tcp_allow', []):
+            raise ValueError('destination exceeds operator ceiling')
+        for requirement in allowed.get('tls_inspect', []):
+            if (requirement['host'], requirement['port']) == (endpoint['host'], endpoint['port']):
+                if requirement not in network.get('tls_inspect', []):
+                    raise ValueError('required inspection missing')
+
+
+def request_arguments(request, config, directory):
+    if not isinstance(request, dict) or set(request) != {'action', 'id', 'nonce', 'image', 'policy'}:
+        raise ValueError('invalid lifecycle request')
+    action, identifier = request['action'], request['id']
+    if action not in ('create', 'start', 'stop', 'delete', 'verify', 'update', 'abort', 'adopt', 'credentials'):
+        raise ValueError('unavailable lifecycle operation')
+    if not isinstance(identifier, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}', identifier):
+        raise ValueError('invalid guest identifier')
+    profile(config['resource_profile'])
+    args = [str(BIN / 'kata-runtime'), action, identifier, '--node-transport', 'linux-local',
+            '--state-dir', str(PRIVATE), '--resource-profile', config['resource_profile'],
+            '--max-sandboxes', str(capacity(config['max_sandboxes']))]
+    nonce = request['nonce']
+    if nonce is not None:
+        if not isinstance(nonce, str) or not re.fullmatch('[a-zA-Z0-9-]{16,128}', nonce):
+            raise ValueError('invalid proof nonce')
+        args += ['--proof-nonce', nonce]
+    if action in ('create', 'start', 'verify', 'update', 'adopt'):
+        ceiling, images = authority()
+        validate_policy(request['policy'], ceiling)
+        path = directory / 'policy.json'
+        write(path, json.dumps(request['policy']))
+        args += ['--policy-file', str(path)]
+        image = request['image']
+        if not isinstance(image, str) or image not in images or not re.fullmatch(
+                r'[a-z0-9][a-z0-9./:_-]+@sha256:[a-f0-9]{64}', image):
+            raise ValueError('image not admitted by operator')
+        args += ['--image', image]
+    return args
+
+
+def guest_route(output, identifier, account):
+    # Export only the adapter's SSH client route. The privileged state tree stays private.
+    directory = ROUTES / identifier
+    if not (PRIVATE / identifier).exists():
+        if directory.exists():
+            shutil.rmtree(directory)
+        return
+    if 'private_key_path' not in output:
+        return
+    for path in (ROUTES, directory):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or path.stat().st_uid != 0:
+            raise ValueError('untrusted route directory')
+        os.chown(path, 0, account.pw_gid)
+        path.chmod(0o710)
+    for field, name in [('private_key_path', 'client_key'), ('known_hosts_path', 'known_hosts')]:
+        source = PRIVATE / identifier / name
+        if output[field] != str(source):
+            raise ValueError('unexpected guest route')
+        target = directory / name
+        data = trusted(source)
+        # Never open an operator-owned copy as root. Replace it atomically from
+        # the trusted state and let only the individual operator read it.
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+            file.write(data)
+            file.flush()
+            os.fchmod(file.fileno(), 0o400)
+            os.fchown(file.fileno(), account.pw_uid, account.pw_gid)
+        os.replace(file.name, target)
+        output[field] = str(target)
+
+
+def operate():
+    # No user-selected paths, environment, command fragments, or trust roots cross sudo.
+    os.umask(0o077)
+    os.chdir('/')
+    config = json.loads(trusted(CONFIG))
+    account = pwd.getpwnam(config['operator'])
+    if not account.pw_uid or not account.pw_gid or os.environ.get('SUDO_UID') != str(account.pw_uid):
+        raise ValueError('unexpected operator')
+    for name in ('kata-runtime', 'kata-network'):
+        path = BIN / name
+        if path.is_symlink() or path.stat().st_uid or path.stat().st_mode & 0o022 or file_digest(path) != config['binaries_sha256'][name]:
+            raise ValueError('runtime differs from node identity')
+    header = sys.stdin.buffer.readline(MAX_REQUEST + 1)
+    if len(header) > MAX_REQUEST or not header.endswith(b'\n'):
+        raise ValueError('invalid lifecycle header')
+    request = json.loads(header)
+    for directory in (PRIVATE.parent, PRIVATE):
+        directory.mkdir(mode=0o711 if directory == PRIVATE.parent else 0o700, exist_ok=True)
+        if directory.is_symlink() or directory.stat().st_uid or directory.stat().st_mode & 0o022:
+            raise ValueError('untrusted state directory')
+    with tempfile.TemporaryDirectory(dir=PRIVATE) as temp:
+        args = request_arguments(request, config, Path(temp))
+        payload = sys.stdin.buffer.read(256 * 1024 + 1)
+        if len(payload) > 256 * 1024 or (payload and request['action'] != 'credentials'):
+            raise ValueError('unexpected lifecycle input')
+        result = subprocess.run(args, input=payload, capture_output=True, timeout=600,
+                                env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                                     'HOME': '/root', 'LC_ALL': 'C'})
+        if result.returncode:
+            raise ValueError('signed guest lifecycle operation failed')
+        output = json.loads(result.stdout)
+        guest_route(output, request['id'], account)
+        print(json.dumps(output))
+
+
 def install(args):
     cpu, memory, disk, size = profile(args.resource_profile)
     capacity(args.max_sandboxes)
@@ -385,8 +560,7 @@ state = "/run/containerd"
 ''', 0o644)
     write('/etc/systemd/system/containerd.service.d/openshell-kata.conf', '[Unit]\nRequires=openshell-kata-pool.service\nAfter=openshell-kata-pool.service\n', 0o644)
     prepare_ssh(args.operator)
-    write('/etc/sudoers.d/openshell-kata-operator', args.operator + ' ALL=(root) NOPASSWD: /usr/bin/timeout\n', 0o440)
-    run('visudo', '-cf', '/etc/sudoers.d/openshell-kata-operator')
+    install_operator(args.operator)
     run('systemctl', 'daemon-reload')
     run('systemctl', 'enable', '--now', 'openshell-kata-pool.service', 'openshell-kata-node-ssh.service')
     run('systemctl', 'restart', 'containerd.service')
@@ -394,8 +568,16 @@ state = "/run/containerd"
 
 
 def main():
+    if sys.argv[1:] == ['--operate']:
+        try:
+            operate()
+        except Exception:
+            # No operator secrets or untrusted exception strings in the system log.
+            sys.exit('Native guest operation rejected or failed')
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--install-operator', action='store_true')
     mode.add_argument('--verify', action='store_true')
     mode.add_argument('--reconstruct', action='store_true')
     parser.add_argument('--archive', type=Path)
@@ -406,7 +588,7 @@ def main():
     parser.add_argument('--max-sandboxes', type=int,
                         help=f'retained guests the node admits at once (1..{MAX_SANDBOXES_LIMIT})')
     args = parser.parse_args()
-    if not args.verify and not args.reconstruct and not all((args.archive, args.binary_dir, args.pool_dir, args.max_sandboxes)):
+    if not args.install_operator and not args.verify and not args.reconstruct and not all((args.archive, args.binary_dir, args.pool_dir, args.max_sandboxes)):
         parser.error('installation requires --archive, --binary-dir, --pool-dir and --max-sandboxes')
     if platform.system() != 'Linux' or platform.machine() != 'x86_64' or os.geteuid() != 0:
         raise ValueError('native setup requires root on a dedicated x86_64 Linux node')
@@ -415,6 +597,13 @@ def main():
             raise ValueError('required upstream command missing: ' + command)
     if not Path('/dev/kvm').is_char_device():
         raise ValueError('nested KVM is required')
+    if args.install_operator:
+        config = json.loads(trusted(CONFIG))
+        verify(config)
+        if trusted(BIN / 'linux_node.py') != Path(__file__).read_bytes():
+            raise ValueError('signed node installer differs')
+        install_operator(config['operator'])
+        return
     if args.reconstruct:
         reconstruct(json.loads(CONFIG.read_text()))
         return
