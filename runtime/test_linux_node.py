@@ -75,6 +75,39 @@ class NativeNodeTests(unittest.TestCase):
 
 
 
+    def test_broker_can_traverse_only_the_parent_after_restrictive_creation(self):
+        import os
+        import stat
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / 'node' / 'lifecycle'
+            original = Path.lstat
+
+            def owned(path):
+                data = list(original(path))
+                data[stat.ST_UID] = 0
+                return os.stat_result(data)
+
+            with patch.object(node, 'PRIVATE', state), patch.object(Path, 'lstat', owned):
+                old = os.umask(0o077)
+                try:
+                    node.prepare_lifecycle_directories()
+                    self.assertEqual(stat.S_IMODE(original(state.parent).st_mode), 0o711)
+                    self.assertEqual(stat.S_IMODE(original(state).st_mode), 0o700)
+                    state.parent.chmod(0o700)
+                    node.prepare_lifecycle_directories()
+                    self.assertEqual(stat.S_IMODE(original(state.parent).st_mode), 0o711)
+                    state.chmod(0o777)
+                    with self.assertRaises(ValueError):
+                        node.prepare_lifecycle_directories()
+                    state.rmdir()
+                    state.symlink_to(temp)
+                    with self.assertRaises(ValueError):
+                        node.prepare_lifecycle_directories()
+                finally:
+                    os.umask(old)
+
     def test_operator_rule_grants_one_isolated_invocation(self):
         self.assertEqual(node.operator_rule('runtime'),
                          'runtime ALL=(root) NOPASSWD: NOSETENV: /usr/bin/python3 -I /opt/openshell-kata/linux_node.py --operate\n')

@@ -411,6 +411,18 @@ def guest_route(output, identifier, account):
         output[field] = str(target)
 
 
+def prepare_lifecycle_directories():
+    # A restrictive service umask can strip the traversal bits needed by
+    # the dynamic broker to read its public policy under jobs/. Keep guest
+    # records inaccessible and never follow a replaced state directory.
+    for directory, mode in ((PRIVATE.parent, 0o711), (PRIVATE, 0o700)):
+        directory.mkdir(mode=mode, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+            raise ValueError('untrusted state directory')
+        directory.chmod(mode)
+
+
 def operate():
     # No user-selected paths, environment, command fragments, or trust roots cross sudo.
     os.umask(0o077)
@@ -427,11 +439,8 @@ def operate():
     if len(header) > MAX_REQUEST or not header.endswith(b'\n'):
         raise ValueError('invalid lifecycle header')
     request = json.loads(header)
-    for directory in (PRIVATE.parent, PRIVATE):
-        directory.mkdir(mode=0o711 if directory == PRIVATE.parent else 0o700, exist_ok=True)
-        if directory.is_symlink() or directory.stat().st_uid or directory.stat().st_mode & 0o022:
-            raise ValueError('untrusted state directory')
-    with tempfile.TemporaryDirectory(dir=PRIVATE) as temp:
+    prepare_lifecycle_directories()
+    with tempfile.TemporaryDirectory(dir=PRIVATE, prefix='.tmp') as temp:
         args = request_arguments(request, config, Path(temp))
         payload = sys.stdin.buffer.read(256 * 1024 + 1)
         if len(payload) > 256 * 1024 or (payload and request['action'] != 'credentials'):
