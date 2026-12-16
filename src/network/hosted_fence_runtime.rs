@@ -26,6 +26,8 @@ const LIMIT: u64 = 131072;
 #[serde(deny_unknown_fields)]
 pub(super) struct GuardConfig {
     version: u32,
+    #[serde(default)]
+    aws_vpc_cni: bool,
     pub(super) node_uid: String,
     pub(super) shim_path: PathBuf,
     shim_sha256: String,
@@ -253,7 +255,9 @@ fn wrap_shim(config: &GuardConfig, args: &[String]) -> Result<()> {
                 } else {
                     in_network_namespace(config, &netns, uid, Mode::Install)?;
                 }
-                super::hosted_fence_neighbor::initialize(config, &netns, &intent)?;
+                if config.aws_vpc_cni {
+                    super::hosted_fence_neighbor::initialize(config, &netns, &intent)?;
+                }
             }
             Some("container") => {
                 let retained = read_retained(uid)?;

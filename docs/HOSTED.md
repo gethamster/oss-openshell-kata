@@ -291,6 +291,11 @@ the actual CNI namespace. `kata-runtime-guard` installs the fence before delegat
 to the pinned official Kata shim. Unsupported identities, absent intent or
 unqualified packet paths fail before VM startup.
 
+Set `aws_vpc_cni` to true in the runtime guard and inventory settings only on
+AWS VPC CNI. Omit it on existing nodes to preserve the original network setup
+and all DNS expiry deadlines. With this setting enabled, only nonempty DNS
+answers fully covered by permanent deny ranges can outlive their DNS deadline.
+
 For AWS VPC CNI's synthetic `169.254.1.1` gateway, the wrapper also installs an
 exact permanent host neighbor before VM startup. It verifies both veth peer
 indices, the guest and gateway MAC addresses, and the direct host route first.

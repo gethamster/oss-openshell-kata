@@ -38,6 +38,7 @@ async fn inventory_cli_once_publishes_short_lived_private_file_and_preserves_it_
         protected_hostnames: vec![],
         resolver_ip: "127.0.0.1".parse()?,
         resolver_port: 53,
+        aws_vpc_cni: false,
         baseline_denied_cidrs: vec!["10.1.0.0/16".into()],
         include_external_names: true,
         trusted_external_name_services: vec![],

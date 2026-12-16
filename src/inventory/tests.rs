@@ -24,6 +24,7 @@ pub(super) fn fixture_config(root: &Path) -> Result<InventoryConfig> {
     std::fs::set_permissions(&kubeconfig, std::fs::Permissions::from_mode(0o600))?;
     Ok(InventoryConfig {
         version: 1,
+        aws_vpc_cni: false,
         kubectl_path: kubectl,
         kubectl_sha256: format!("{:x}", Sha256::digest(script)),
         kubeconfig_path: kubeconfig,
@@ -403,5 +404,19 @@ fn dns_expiry_is_required_for_every_address_outside_permanent_deny_ranges() -> R
             &baseline
         )?);
     }
+    Ok(())
+}
+
+#[test]
+fn existing_inventory_settings_preserve_dns_expiry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut settings = serde_json::to_value(fixture_config(dir.path())?)?;
+    settings
+        .as_object_mut()
+        .context("inventory settings")?
+        .remove("aws_vpc_cni");
+    assert!(!serde_json::from_value::<InventoryConfig>(settings.clone())?.aws_vpc_cni);
+    settings["aws_vpc_cni"] = json!(true);
+    assert!(serde_json::from_value::<InventoryConfig>(settings)?.aws_vpc_cni);
     Ok(())
 }

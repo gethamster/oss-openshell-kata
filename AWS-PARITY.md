@@ -4,7 +4,7 @@ This comparison covers Kata main at `a852542` and the AWS branch at `c44190b`.
 Both fixes since the split apply to EKS. The credentials step receives the
 operator’s guest network CIDR, and idle connections no longer delay new guard
 handshakes. The AWS branch keeps the exact VPC CNI neighbor check before boot.
-DNS answers wholly covered by permanent deny ranges no longer shorten inventory
+With `aws_vpc_cni` enabled, DNS answers wholly covered by permanent deny ranges no longer shorten inventory
 freshness. Empty or partly covered answers still expire on their DNS deadlines.
 
 ## Remaining differences

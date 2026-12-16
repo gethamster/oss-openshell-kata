@@ -75,7 +75,9 @@ async fn refresh(config: &InventoryConfig) -> Result<InfrastructureInventory> {
         let answer = dns::observe(config, name).await?;
         // DNS expiry matters only for addresses whose denial relies on this
         // answer. A permanent operator deny range already covers its members.
-        if !covered_by_baseline(&answer.cidrs, &config.baseline_denied_cidrs)? {
+        if !config.aws_vpc_cni
+            || !covered_by_baseline(&answer.cidrs, &config.baseline_denied_cidrs)?
+        {
             deadline = deadline.min(answer.valid_until);
             monotonic_deadline = monotonic_deadline.min(answer.monotonic_deadline);
         }
