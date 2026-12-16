@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 #[path = "hosted_fence_linux.rs"]
 mod hosted_fence_linux;
+#[path = "hosted_fence_neighbor.rs"]
+mod hosted_fence_neighbor;
 #[path = "hosted_fence_runtime.rs"]
 mod hosted_fence_runtime;
 #[path = "hosted_fence_packet.rs"]

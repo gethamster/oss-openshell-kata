@@ -19,6 +19,8 @@ pub struct InventoryConfig {
     pub resolver_ip: IpAddr,
     #[serde(default = "dns_port")]
     pub resolver_port: u16,
+    #[serde(default)]
+    pub aws_vpc_cni: bool,
     pub baseline_denied_cidrs: Vec<String>,
     #[serde(default = "yes")]
     pub include_external_names: bool,
