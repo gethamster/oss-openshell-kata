@@ -5,7 +5,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -34,6 +34,10 @@ pub struct State {
     pub refreshed_with: Mutex<Vec<String>>,
     /// How many renewals the gateway makes without its answer arriving.
     pub refresh_answers_lost: AtomicUsize,
+    /// How many reports meet another write of the same sandbox and are not recorded.
+    pub reports_aborted: AtomicUsize,
+    /// The sandbox no longer exists, so the gateway refuses each of its sign-ins.
+    pub deleted: AtomicBool,
     /// The sign-in replaced last and the one that replaced it.
     rotation: Mutex<Option<(String, String)>>,
     pub refreshed: Notify,
@@ -76,6 +80,9 @@ impl State {
         })
     }
     fn authorize<T>(&self, request: &Request<T>, renewal: bool) -> Result<(), Status> {
+        if self.deleted.load(Ordering::SeqCst) {
+            return Err(Status::unauthenticated("sandbox identity does not exist"));
+        }
         let token = request
             .metadata()
             .get("authorization")
@@ -83,7 +90,9 @@ impl State {
             .unwrap_or_default();
         let launch = matches!(
             token,
-            "Bearer initial-credential" | "Bearer fresh-start-credential"
+            "Bearer initial-credential"
+                | "Bearer repeated-start-credential"
+                | "Bearer fresh-start-credential"
         );
         // Only the newest renewed sign-in works; the one before may repeat its renewal.
         let renewed = self
@@ -98,7 +107,8 @@ impl State {
                 "fixture requires a sandbox credential",
             ));
         }
-        if token == "Bearer initial-credential"
+        if launch
+            && token != "Bearer fresh-start-credential"
             && !replays
             && self
                 .initial_expires
@@ -293,6 +303,14 @@ where
                 state,
                 request,
                 |state, request: Request<o::ReportSandboxConfigurationRequest>| {
+                    let one_less = |left: usize| left.checked_sub(1);
+                    if state
+                        .reports_aborted
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                        .is_ok()
+                    {
+                        return Err(Status::aborted("concurrent modification"));
+                    }
                     state
                         .reports
                         .lock()

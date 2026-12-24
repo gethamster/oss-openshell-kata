@@ -1,4 +1,5 @@
 mod credentials;
+mod first_contact;
 pub(crate) mod waiting;
 
 use crate::network::mediation::GuestMaterial;
@@ -234,6 +235,12 @@ struct Authentication {
 #[derive(Deserialize)]
 struct SupervisorAuthentication {
     gateway_token: String,
+    /// When the gateway token ends, in Unix seconds; 0 when it does not.
+    #[serde(default)]
+    gateway_expires_at: i64,
+    /// The launch this sign-in belongs to. A renewal answers with the same one.
+    #[serde(default)]
+    runtime_generation: Option<String>,
     ssh_host_private_key: String,
 }
 
@@ -246,6 +253,11 @@ pub fn validate_authentication(bytes: &[u8]) -> Result<()> {
     russh::keys::decode_secret_key(&auth.supervisor.ssh_host_private_key, None)
         .context("invalid gateway SSH host key")?;
     Ok(())
+}
+
+/// Whether a sandbox runs behind a verified VM boundary, and so renews its sign-in.
+pub(crate) fn is_enforced(config: &Config, vm_policy: Option<&crate::profile::VmPolicy>) -> bool {
+    vm_policy.is_some() || config.runtime_profile == RuntimeProfile::Kubernetes
 }
 
 /// The readiness reason for a provider snapshot: the gateway's own reason when it
@@ -477,7 +489,7 @@ impl Runtime {
     }
     /// Whether execution requires the verified VM boundary to be Ready.
     pub fn is_enforced(&self) -> bool {
-        self.vm_policy.is_some() || self.config.runtime_profile == RuntimeProfile::Kubernetes
+        is_enforced(&self.config, self.vm_policy.as_ref())
     }
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         let (directory, task) = ssh::listen(
@@ -553,7 +565,7 @@ impl Runtime {
         }).await
     }
     async fn supervise(self: &Arc<Self>, ssh_path: PathBuf) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.first_client().await?;
         let mut attempts = 0;
         let snapshot = loop {
             let request = self.request(s::GetSandboxConfigRequest {
@@ -611,9 +623,7 @@ impl Runtime {
                 ..Default::default()
             }),
         };
-        client
-            .report_sandbox_configuration(self.request(pending)?)
-            .await?;
+        self.report_admission(&mut client, pending).await?;
         self.start_main().await?;
         self.report_accepted(&mut client, &snapshot).await?;
         let mut last_snapshot = snapshot;
@@ -1008,21 +1018,20 @@ impl Runtime {
         client: &mut o::open_shell_client::OpenShellClient<Channel>,
         snapshot: &s::GetSandboxConfigResponse,
     ) -> Result<()> {
-        client
-            .report_sandbox_configuration(self.request(o::ReportSandboxConfigurationRequest {
-                sandbox_id: self.id.to_string(),
-                admission: Some(o::SandboxConfigurationAdmission {
-                    instance_id: self.instance.clone(),
-                    state: 2,
-                    policy_version: snapshot.version,
-                    policy_hash: snapshot.policy_hash.clone(),
-                    config_revision: snapshot.config_revision,
-                    provider_env_revision: snapshot.provider_env_revision,
-                    ..Default::default()
-                }),
+        let accepted = o::ReportSandboxConfigurationRequest {
+            sandbox_id: self.id.to_string(),
+            admission: Some(o::SandboxConfigurationAdmission {
+                instance_id: self.instance.clone(),
+                state: 2,
+                policy_version: snapshot.version,
+                policy_hash: snapshot.policy_hash.clone(),
+                config_revision: snapshot.config_revision,
+                provider_env_revision: snapshot.provider_env_revision,
                 ..Default::default()
-            })?)
-            .await?;
+            }),
+            ..Default::default()
+        };
+        self.report_admission(client, accepted).await?;
         if snapshot.policy_source == s::PolicySource::Sandbox as i32 {
             client
                 .report_policy_status(self.request(o::ReportPolicyStatusRequest {
