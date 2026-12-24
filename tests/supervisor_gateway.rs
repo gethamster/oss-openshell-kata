@@ -365,7 +365,7 @@ async fn bootstrap_refresh_capture_relay_and_gateway_outage() -> anyhow::Result<
             .lock()
             .expect("headers")
             .iter()
-            .any(|value| value == "Bearer refreshed-credential"),
+            .any(|value| value.starts_with("Bearer refreshed-credential-")),
         "startup relay must use the replacement credential"
     );
     // A gateway restart drops the session; the guest keeps running and the
@@ -666,6 +666,8 @@ async fn hosted_driver_round_trip_replaces_runtime_identity_and_deletes_record()
     Ok(())
 }
 
+#[path = "support/launch_wait_cases.rs"]
+mod launch_wait_cases;
 #[path = "support/recovery_cases.rs"]
 mod recovery_cases;
 
@@ -730,7 +732,7 @@ async fn slow_boot_renews_nearly_expired_launch_credentials_before_ready() -> an
             .lock()
             .expect("fixture headers")
             .iter()
-            .any(|value| value == "Bearer refreshed-credential")
+            .any(|value| value.starts_with("Bearer refreshed-credential-"))
     );
     fixture.close().await;
     Ok(())

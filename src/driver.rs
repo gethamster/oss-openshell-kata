@@ -7,7 +7,7 @@ use crate::{
     guest,
     proto::openshell::{compute::v1 as c, extension::v1 as e},
     recovery::{Retained, Store},
-    supervisor::{Phase, Runtime},
+    supervisor::{Phase, Runtime, waiting::LAUNCH_RENEWAL_INTERVAL},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +32,8 @@ pub struct Driver {
     in_flight: Arc<settlement::InFlight>,
     recovery: Option<Store>,
     operator_policy: Option<crate::profile::VmPolicy>,
+    /// How often a sandbox whose guest is still being launched renews its sign-in.
+    launch_renewal: Duration,
     /// Ends long-lived watch streams so a graceful server shutdown can drain.
     shutdown: CancellationToken,
 }
@@ -138,8 +140,14 @@ impl Driver {
             in_flight: Arc::default(),
             recovery,
             operator_policy,
+            launch_renewal: LAUNCH_RENEWAL_INTERVAL,
             shutdown: CancellationToken::new(),
         })
+    }
+    /// Renew the sign-in of a sandbox that is still being launched every `every`.
+    pub fn with_launch_renewal(mut self, every: Duration) -> Self {
+        self.launch_renewal = every;
+        self
     }
     fn runtime_identity(&self, runtime: &Runtime) -> String {
         if self.config.runtime_profile == RuntimeProfile::Kubernetes {
