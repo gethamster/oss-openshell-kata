@@ -373,8 +373,11 @@ sandbox's cancellation behind a global lock. Access is withdrawn before bounded
 cleanup. Gateway-session identity and compute-runtime identity are tracked
 separately. Supervisor credentials remain in memory and refresh before expiry,
 also while a create or start still waits for its guest, which can take longer than
-one credential lasts; public observations and retained recovery records never
-contain them.
+one credential lasts. A start the gateway repeats after its own restart can carry
+a credential that is partly used up: it is renewed before anything of the sandbox
+is touched, or the start is refused and the sandbox reported as failed, so that a
+stop and start brings a new one. Public observations and retained recovery
+records never contain credentials.
 
 The private recovery registry retains bounded credential-free intent. Adapter
 restart validates all records before mutation, stops retained guests and exposes

@@ -303,8 +303,12 @@ to the bounded `timeout` command as root for node administration; do not expose
 that account or its keys to guests.
 
 Use a private absolute `--recovery-dir` on the adapter, separate from
-`OPENSHELL_KATA_STATE_DIR`. Restart recovery stops retained compute and exposes
-credential-free stopped intent; a fresh authenticated Start is required. Node
+`OPENSHELL_KATA_STATE_DIR`. An adapter restart, also one by an update, keeps a
+guest of the local profile that still proves its enforcement and stops every other
+one, on Kubernetes all of them (see `docs/ENFORCEMENT_CONTRACT.md`). A kept guest
+that no Start re-attaches within `--adoption-grace-secs` is stopped too. Both are exposed as credential-free stopped
+intent; a fresh authenticated Start is required, which re-attaches a kept guest
+and starts a stopped one. Node
 boot identity changes require complete absence of the old namespace and link,
 confirmed stopped containerd tasks and the same private snapshot. Recovery
 creates new generation-owned attachment observations and packet-fence proofs,

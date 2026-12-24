@@ -1,5 +1,5 @@
 use super::*;
-use crate::supervisor::waiting;
+use crate::supervisor::waiting::LaunchSignIn;
 
 // Own lifecycle work until its cleanup completes, even after RPC cancellation.
 impl Driver {
@@ -56,6 +56,14 @@ impl Driver {
             .clone();
         crate::supervisor::validate_authentication(&authentication)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let sign_in = LaunchSignIn::take(
+            &config,
+            &id,
+            &authentication,
+            self.launch_renewal,
+            crate::supervisor::is_enforced(&config, policy.as_ref()),
+        )
+        .await?;
         let nonce = uuid::Uuid::new_v4().to_string();
         // The outer result ends the create before anything was launched; the inner
         // one is the launch's own and needs its cleanup.
@@ -97,10 +105,7 @@ impl Driver {
                 .await,
             )
         };
-        let (guest_result, renewed) =
-            waiting::renew_while(&config, &id, &authentication, self.launch_renewal, launch)
-                .await
-                .map_err(internal)?;
+        let (guest_result, renewed) = sign_in.renew_while(launch).await;
         let guest_result = guest_result?;
         let guest = match guest_result {
             Ok(Some(guest)) => guest,
@@ -209,15 +214,28 @@ impl Driver {
                 network: crate::network::NetworkPolicy::default(),
                 ..policy
             });
+        let sign_in = LaunchSignIn::take(
+            &config,
+            &id,
+            &request.launch_authentication,
+            self.launch_renewal,
+            crate::supervisor::is_enforced(&config, policy.as_ref()),
+        )
+        .await;
+        let sign_in = match sign_in {
+            Ok(sign_in) => sign_in,
+            Err(refusal) => {
+                if refusal.code() == tonic::Code::FailedPrecondition {
+                    self.set_start_refused(&id, true).await;
+                }
+                return Err(refusal);
+            }
+        };
         self.persist(&Retained::new(
             retained.sandbox.clone(),
             retained.runtime_identity.clone(),
             request.generation_id.clone(),
         ))?;
-        if let Some(old) = &old {
-            old.phase.send_replace(Phase::Stopping);
-            old.close().await;
-        }
         let nonce = uuid::Uuid::new_v4().to_string();
         let network = self
             .hosted_network_for(&retaining, &retained.sandbox)
@@ -227,6 +245,10 @@ impl Driver {
         let kept = old.is_none() && self.registry.write().await.adopted.remove(id.as_str());
         let result = async {
             let launch = async {
+                if let Some(old) = &old {
+                    old.phase.send_replace(Phase::Stopping);
+                    old.close().await;
+                }
                 if kept
                     && let Some(guest) = self
                         .adopt(&retaining, &config, &retained.sandbox, &id)
@@ -251,15 +273,7 @@ impl Driver {
                 .map_err(internal)?
                 .ok_or_else(|| Status::internal("missing guest route"))
             };
-            let (guest, renewed) = waiting::renew_while(
-                &config,
-                &id,
-                &request.launch_authentication,
-                self.launch_renewal,
-                launch,
-            )
-            .await
-            .map_err(internal)?;
+            let (guest, renewed) = sign_in.renew_while(launch).await;
             let guest = guest?;
             let runtime = Runtime::new_with_policy(
                 retained.sandbox,
@@ -300,6 +314,18 @@ impl Driver {
         result
     }
 
+    /// Every repeat of a refused start carries the same sign-in, so report the sandbox
+    /// as failed until it is stopped; the gateway then issues another one.
+    async fn set_start_refused(&self, id: &SandboxId, refused: bool) {
+        let mut registry = self.registry.write().await;
+        if let Some(retained) = registry.retained.get_mut(id.as_str()) {
+            retained.start_refused = refused;
+        }
+        if let Some(runtime) = registry.active.get(id.as_str()).filter(|_| refused) {
+            runtime.phase.send_replace(Phase::Failed);
+        }
+    }
+
     pub(super) async fn stop_sandbox_owned(
         &self,
         request: Request<c::StopSandboxRequest>,
@@ -318,6 +344,7 @@ impl Driver {
             return Err(Status::not_found("sandbox not found"));
         }
         self.registry.write().await.adopted.remove(id.as_str());
+        self.set_start_refused(&id, false).await;
         if let Some(runtime) = &runtime {
             runtime.phase.send_replace(Phase::Stopping);
             runtime.close().await;

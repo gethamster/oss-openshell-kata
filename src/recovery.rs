@@ -21,12 +21,19 @@ const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 128;
 
+/// What a person reads when a start carried a sign-in that is no longer valid.
+pub const START_REFUSED: &str =
+    "the launch sign-in is no longer valid; stop the sandbox and start it again";
+
 /// Validated sandbox intent, separate from live supervisor authentication.
 #[derive(Clone)]
 pub struct Retained {
     pub sandbox: c::DriverSandbox,
     pub runtime_identity: String,
     pub generation: String,
+    /// The last start was refused because its sign-in is no longer valid. In memory
+    /// only.
+    pub start_refused: bool,
 }
 
 impl Retained {
@@ -43,15 +50,24 @@ impl Retained {
             sandbox,
             runtime_identity,
             generation,
+            start_refused: false,
         }
     }
 
     pub fn observation(&self) -> c::DriverSandbox {
         let mut sandbox = self.sandbox.clone();
-        sandbox.status = Some(c::DriverSandboxStatus {
-            name: sandbox.name.clone(),
-            instance_id: self.runtime_identity.clone(),
-            conditions: vec![
+        let conditions = if self.start_refused {
+            // Only a failed sandbox can be stopped and started again, which is what
+            // makes the gateway issue another sign-in.
+            vec![c::DriverCondition {
+                r#type: "Ready".into(),
+                status: "False".into(),
+                reason: "RuntimeError".into(),
+                message: START_REFUSED.into(),
+                ..Default::default()
+            }]
+        } else {
+            vec![
                 c::DriverCondition {
                     r#type: "Ready".into(),
                     status: "False".into(),
@@ -65,7 +81,12 @@ impl Retained {
                     message: "Recovered intent; fresh gateway Start authentication required".into(),
                     ..Default::default()
                 },
-            ],
+            ]
+        };
+        sandbox.status = Some(c::DriverSandboxStatus {
+            name: sandbox.name.clone(),
+            instance_id: self.runtime_identity.clone(),
+            conditions,
             ..Default::default()
         });
         sandbox

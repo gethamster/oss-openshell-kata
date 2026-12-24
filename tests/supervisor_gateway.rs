@@ -54,6 +54,23 @@ fn executable(path: &Path, contents: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn serve(
+    root: &Path,
+    listener: TcpListener,
+    state: Arc<State>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>> {
+    let identity = Identity::from_pem(
+        fs::read(root.join("server.crt"))?,
+        fs::read(root.join("server.key"))?,
+    );
+    let server = Server::builder()
+        .tls_config(ServerTlsConfig::new().identity(identity))?
+        .add_service(Gateway(state))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown.cancelled_owned());
+    Ok(tokio::spawn(server))
+}
+
 impl Fixture {
     async fn new(command_args: Vec<String>) -> anyhow::Result<Self> {
         let _ = tracing_subscriber::fmt()
@@ -167,17 +184,7 @@ impl Fixture {
                 ..Default::default()
             };
         let shutdown = CancellationToken::new();
-        let future = Server::builder()
-            .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
-                fs::read(root.join("server.crt"))?,
-                fs::read(root.join("server.key"))?,
-            )))?
-            .add_service(Gateway(state.clone()))
-            .serve_with_incoming_shutdown(
-                TcpListenerStream::new(listener),
-                shutdown.clone().cancelled_owned(),
-            );
-        let server = tokio::spawn(future);
+        let server = serve(root, listener, state.clone(), shutdown.clone())?;
         let config = Arc::new(Config {
             socket: root.join("unused.sock"),
             gateway: format!("https://{address}"),
@@ -278,6 +285,22 @@ impl Fixture {
             .expect("fixture spec")
             .launch_authentication = self.authentication()?;
         Ok(intent)
+    }
+    async fn stop_gateway(&mut self) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+    }
+    /// The gateway answers again at the same address.
+    async fn return_gateway(&mut self) -> anyhow::Result<()> {
+        let address = self.runtime.config.gateway.trim_start_matches("https://");
+        let listener = TcpListener::bind(address).await?;
+        self.server = serve(
+            self.files.path(),
+            listener,
+            self.state.clone(),
+            self.shutdown.clone(),
+        )?;
+        Ok(())
     }
     async fn close(self) {
         self.runtime.close().await;
