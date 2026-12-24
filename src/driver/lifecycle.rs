@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::waiting;
 
 // Own lifecycle work until its cleanup completes, even after RPC cancellation.
 impl Driver {
@@ -47,16 +48,6 @@ impl Driver {
             .failed_cleanup
             .get(id.as_str())
             .cloned();
-        if let Some(previous) = previous {
-            guest::lifecycle_with_policy(&self.config, "abort", &id, None, Some(&previous.nonce))
-                .await
-                .map_err(internal)?;
-            self.registry
-                .write()
-                .await
-                .failed_cleanup
-                .remove(id.as_str());
-        }
         let authentication = sandbox
             .spec
             .as_ref()
@@ -65,25 +56,52 @@ impl Driver {
             .clone();
         crate::supervisor::validate_authentication(&authentication)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        self.persist(&Retained::new(
-            sandbox.clone(),
-            String::new(),
-            String::new(),
-        ))?;
         let nonce = uuid::Uuid::new_v4().to_string();
-        let network = self
-            .hosted_network_for(&self.config, &sandbox)
-            .map_err(internal)?;
-        let guest_result = guest::lifecycle_for_network(
-            &config,
-            "create",
-            &id,
-            Some(&sandbox.workspace),
-            policy.as_ref(),
-            Some(&nonce),
-            network.as_ref(),
-        )
-        .await;
+        // The outer result ends the create before anything was launched; the inner
+        // one is the launch's own and needs its cleanup.
+        let launch = async {
+            if let Some(previous) = previous {
+                guest::lifecycle_with_policy(
+                    &self.config,
+                    "abort",
+                    &id,
+                    None,
+                    Some(&previous.nonce),
+                )
+                .await
+                .map_err(internal)?;
+                self.registry
+                    .write()
+                    .await
+                    .failed_cleanup
+                    .remove(id.as_str());
+            }
+            self.persist(&Retained::new(
+                sandbox.clone(),
+                String::new(),
+                String::new(),
+            ))?;
+            let network = self
+                .hosted_network_for(&self.config, &sandbox)
+                .map_err(internal)?;
+            Ok::<_, Status>(
+                guest::lifecycle_for_network(
+                    &config,
+                    "create",
+                    &id,
+                    Some(&sandbox.workspace),
+                    policy.as_ref(),
+                    Some(&nonce),
+                    network.as_ref(),
+                )
+                .await,
+            )
+        };
+        let (guest_result, renewed) =
+            waiting::renew_while(&config, &id, &authentication, self.launch_renewal, launch)
+                .await
+                .map_err(internal)?;
+        let guest_result = guest_result?;
         let guest = match guest_result {
             Ok(Some(guest)) => guest,
             result => {
@@ -102,7 +120,9 @@ impl Driver {
             authentication,
             self.operator_policy.clone(),
             policy,
-        ) {
+        )
+        .and_then(|runtime| runtime.continue_with(renewed).map(|()| runtime))
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 self.compensate_create(sandbox, &id, &nonce).await;
@@ -206,35 +226,41 @@ impl Driver {
         // its enforcement; otherwise it restarts as any retained sandbox does.
         let kept = old.is_none() && self.registry.write().await.adopted.remove(id.as_str());
         let result = async {
-            let adopted = if kept {
-                self.adopt(&retaining, &config, &retained.sandbox, &id)
-                    .await
-            } else {
-                None
-            };
-            let guest = match adopted {
-                Some(guest) => {
-                    tracing::info!(sandbox=%id, "re-attached the guest that kept running");
-                    guest
-                }
-                None => {
-                    guest::lifecycle(&self.config, "stop", &id)
+            let launch = async {
+                if kept
+                    && let Some(guest) = self
+                        .adopt(&retaining, &config, &retained.sandbox, &id)
                         .await
-                        .map_err(internal)?;
-                    guest::lifecycle_for_network(
-                        &config,
-                        "start",
-                        &id,
-                        Some(&retained.sandbox.workspace),
-                        policy.as_ref(),
-                        Some(&nonce),
-                        network.as_ref(),
-                    )
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| Status::internal("missing guest route"))?
+                {
+                    tracing::info!(sandbox=%id, "re-attached the guest that kept running");
+                    return Ok(guest);
                 }
+                guest::lifecycle(&self.config, "stop", &id)
+                    .await
+                    .map_err(internal)?;
+                guest::lifecycle_for_network(
+                    &config,
+                    "start",
+                    &id,
+                    Some(&retained.sandbox.workspace),
+                    policy.as_ref(),
+                    Some(&nonce),
+                    network.as_ref(),
+                )
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::internal("missing guest route"))
             };
+            let (guest, renewed) = waiting::renew_while(
+                &config,
+                &id,
+                &request.launch_authentication,
+                self.launch_renewal,
+                launch,
+            )
+            .await
+            .map_err(internal)?;
+            let guest = guest?;
             let runtime = Runtime::new_with_policy(
                 retained.sandbox,
                 config.clone(),
@@ -244,6 +270,7 @@ impl Driver {
                 policy,
             )
             .map_err(internal)?;
+            runtime.continue_with(renewed).map_err(internal)?;
             guest::verify_runtime(&config, &runtime.spec, &runtime.instance)
                 .await
                 .map_err(internal)?;

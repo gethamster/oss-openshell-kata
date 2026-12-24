@@ -371,8 +371,10 @@ an empty managed-guest inventory; failed observations never count as absence.
 Lifecycle serialization is per sandbox, so a slow create cannot hold another
 sandbox's cancellation behind a global lock. Access is withdrawn before bounded
 cleanup. Gateway-session identity and compute-runtime identity are tracked
-separately. Supervisor credentials remain in memory and refresh before expiry;
-public observations and retained recovery records never contain them.
+separately. Supervisor credentials remain in memory and refresh before expiry,
+also while a create or start still waits for its guest, which can take longer than
+one credential lasts; public observations and retained recovery records never
+contain them.
 
 The private recovery registry retains bounded credential-free intent. Adapter
 restart validates all records before mutation, stops retained guests and exposes

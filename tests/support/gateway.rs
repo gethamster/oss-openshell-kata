@@ -30,28 +30,76 @@ pub struct State {
     pub retry_configs: AtomicUsize,
     pub refresh_calls: AtomicUsize,
     pub initial_expires: Mutex<Option<std::time::Instant>>,
+    /// The sign-in each renewal was asked with, in order.
+    pub refreshed_with: Mutex<Vec<String>>,
+    /// How many renewals the gateway makes without its answer arriving.
+    pub refresh_answers_lost: AtomicUsize,
+    /// The sign-in replaced last and the one that replaced it.
+    rotation: Mutex<Option<(String, String)>>,
     pub refreshed: Notify,
     pub relayed: Notify,
 }
 
 impl State {
-    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
+    /// Rotate the sign-in as the gateway does, or repeat the last rotation.
+    fn renew<T>(&self, request: &Request<T>) -> Result<o::RefreshSandboxTokenResponse, Status> {
+        let number = self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let asked: String = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .expect("fixture credential")
+            .into();
+        self.refreshed_with
+            .lock()
+            .expect("fixture renewals")
+            .push(asked.clone());
+        let mut rotation = self.rotation.lock().expect("fixture rotation");
+        let newest = match rotation.take() {
+            Some((old, new)) if old == asked => new,
+            _ => format!("Bearer refreshed-credential-{number}"),
+        };
+        *rotation = Some((asked, newest.clone()));
+        let lost = |left: usize| left.checked_sub(1);
+        if self
+            .refresh_answers_lost
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, lost)
+            .is_ok()
+        {
+            return Err(Status::unavailable("fixture answer lost"));
+        }
+        self.refreshed.notify_one();
+        Ok(o::RefreshSandboxTokenResponse {
+            token: newest.trim_start_matches("Bearer ").into(),
+            session_id: "fixture-gateway-session".into(),
+            ..Default::default()
+        })
+    }
+    fn authorize<T>(&self, request: &Request<T>, renewal: bool) -> Result<(), Status> {
         let token = request
             .metadata()
             .get("authorization")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        if !matches!(
+        let launch = matches!(
             token,
-            "Bearer initial-credential"
-                | "Bearer refreshed-credential"
-                | "Bearer fresh-start-credential"
-        ) {
+            "Bearer initial-credential" | "Bearer fresh-start-credential"
+        );
+        // Only the newest renewed sign-in works; the one before may repeat its renewal.
+        let renewed = self
+            .rotation
+            .lock()
+            .expect("fixture rotation")
+            .as_ref()
+            .is_some_and(|(old, new)| token == new || (renewal && token == old));
+        let replays = renewal && renewed;
+        if !launch && !renewed {
             return Err(Status::unauthenticated(
                 "fixture requires a sandbox credential",
             ));
         }
         if token == "Bearer initial-credential"
+            && !replays
             && self
                 .initial_expires
                 .lock()
@@ -78,6 +126,7 @@ type UnaryHandler<Q, A> = fn(&State, Request<Q>) -> Result<A, Status>;
 struct Unary<Q, A> {
     state: Arc<State>,
     handler: UnaryHandler<Q, A>,
+    renewal: bool,
     marker: PhantomData<fn(Q) -> A>,
 }
 impl<Q: Send + 'static, A: Send + 'static> tonic::server::UnaryService<Q> for Unary<Q, A> {
@@ -86,8 +135,9 @@ impl<Q: Send + 'static, A: Send + 'static> tonic::server::UnaryService<Q> for Un
     fn call(&mut self, request: Request<Q>) -> Self::Future {
         let state = self.state.clone();
         let handler = self.handler;
+        let renewal = self.renewal;
         Box::pin(async move {
-            state.authorize(&request)?;
+            state.authorize(&request, renewal)?;
             handler(&state, request).map(Response::new)
         })
     }
@@ -104,10 +154,12 @@ where
     Q: Message + Default + Send + 'static,
     A: Message + Default + Send + 'static,
 {
+    let renewal = request.uri().path().ends_with("/RefreshSandboxToken");
     Box::pin(async move {
         let method = Unary {
             state,
             handler,
+            renewal,
             marker: PhantomData,
         };
         Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
@@ -124,7 +176,7 @@ impl tonic::server::StreamingService<o::SupervisorMessage> for Supervisor {
     fn call(&mut self, request: Request<tonic::Streaming<o::SupervisorMessage>>) -> Self::Future {
         let state = self.0.clone();
         Box::pin(async move {
-            state.authorize(&request)?;
+            state.authorize(&request, false)?;
             let mut inbound = request.into_inner();
             let (sender, receiver) = mpsc::channel(8);
             *state.control.lock().expect("fixture control") = Some(sender.clone());
@@ -164,7 +216,7 @@ impl tonic::server::StreamingService<o::RelayFrame> for Relay {
     fn call(&mut self, request: Request<tonic::Streaming<o::RelayFrame>>) -> Self::Future {
         let state = self.0.clone();
         Box::pin(async move {
-            state.authorize(&request)?;
+            state.authorize(&request, false)?;
             let mut inbound = request.into_inner();
             let (sender, receiver) = mpsc::channel(8);
             tokio::spawn(async move {
@@ -252,15 +304,7 @@ where
             "/openshell.v1.OpenShell/RefreshSandboxToken" => unary(
                 state,
                 request,
-                |state, _: Request<o::RefreshSandboxTokenRequest>| {
-                    state.refresh_calls.fetch_add(1, Ordering::SeqCst);
-                    state.refreshed.notify_one();
-                    Ok(o::RefreshSandboxTokenResponse {
-                        token: "refreshed-credential".into(),
-                        session_id: "fixture-gateway-session".into(),
-                        ..Default::default()
-                    })
-                },
+                |state, request: Request<o::RefreshSandboxTokenRequest>| state.renew(&request),
             ),
             "/openshell.v1.OpenShell/ConnectSupervisor" => Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())

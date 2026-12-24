@@ -1,4 +1,5 @@
 mod credentials;
+pub(crate) mod waiting;
 
 use crate::network::mediation::GuestMaterial;
 use crate::{
@@ -86,7 +87,7 @@ impl Drop for Zeroizing {
     }
 }
 
-struct GatewayCredential {
+pub(crate) struct GatewayCredential {
     token: String,
     session_id: Option<String>,
 }
@@ -257,6 +258,25 @@ fn readiness_reason(snapshot_reason: i32, withheld: bool) -> i32 {
     } else {
         0
     }
+}
+
+/// A gateway request signed in as one sandbox.
+fn authorized<T>(message: T, token: &str) -> Result<Request<T>> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse()?);
+    Ok(request)
+}
+
+async fn connect(config: &Config) -> Result<o::open_shell_client::OpenShellClient<Channel>> {
+    let ca = tokio::fs::read(&config.gateway_ca).await?;
+    let channel = Endpoint::from_shared(config.gateway.clone())?
+        .connect_timeout(Duration::from_secs(10))
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))?
+        .connect()
+        .await?;
+    Ok(o::open_shell_client::OpenShellClient::new(channel))
 }
 
 /// One runtime generation; credentials never enter guest commands or logs.
@@ -431,6 +451,14 @@ impl Runtime {
         credential.token = auth.supervisor.gateway_token;
         Ok(())
     }
+    /// Continue with the sign-in renewed while this guest's machine was prepared.
+    pub(crate) fn continue_with(&self, renewed: GatewayCredential) -> Result<()> {
+        *self
+            .gateway_token
+            .write()
+            .map_err(|_| anyhow::anyhow!("runtime credential lock unavailable"))? = renewed;
+        Ok(())
+    }
     /// Whether attached provider credentials are injected by the host broker.
     fn mediates_providers(&self) -> bool {
         // The local host broker and the hosted network broker both hold the
@@ -499,28 +527,14 @@ impl Runtime {
         self.endpoint.lock().await.take();
     }
     fn request<T>(&self, message: T) -> Result<Request<T>> {
-        let mut request = Request::new(message);
-        request.metadata_mut().insert(
-            "authorization",
-            format!(
-                "Bearer {}",
-                self.gateway_token
-                    .read()
-                    .map_err(|_| anyhow::anyhow!("runtime credential lock unavailable"))?
-                    .token
-            )
-            .parse()?,
-        );
-        Ok(request)
+        let credential = self
+            .gateway_token
+            .read()
+            .map_err(|_| anyhow::anyhow!("runtime credential lock unavailable"))?;
+        authorized(message, &credential.token)
     }
     async fn client(&self) -> Result<o::open_shell_client::OpenShellClient<Channel>> {
-        let ca = tokio::fs::read(&self.config.gateway_ca).await?;
-        let channel = Endpoint::from_shared(self.config.gateway.clone())?
-            .connect_timeout(Duration::from_secs(10))
-            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))?
-            .connect()
-            .await?;
-        Ok(o::open_shell_client::OpenShellClient::new(channel))
+        connect(&self.config).await
     }
     async fn refresh_credential(
         &self,
